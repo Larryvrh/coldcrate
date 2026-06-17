@@ -112,6 +112,17 @@ class ChunkWriter:
         schema_bytes = schema.to_json_bytes()
         schema_size = len(schema_bytes)
         data_start = _fmt.SCHEMA_OFFSET + _fmt.align8(schema_size)
+        # When the chunk is encrypted, the schema is encrypted too (same per-unit
+        # scheme at the fixed pseudo-offset SCHEMA_OFFSET): an encrypted chunk's
+        # field names/types/descriptions are as sensitive as its values, and the
+        # schema is useless without the key anyway.  XTS is length-preserving, so
+        # schema_size and the layout are unchanged.
+        if master is not None:
+            schema_stored = _crypto.encrypt_payload(
+                bytes(master), _fmt.SCHEMA_OFFSET, schema_bytes
+            )
+        else:
+            schema_stored = schema_bytes
 
         header = _fmt.ChunkHeader(
             version=_fmt.FORMAT_VERSION,
@@ -145,7 +156,7 @@ class ChunkWriter:
                 )
             )
             file.write(_fmt.pack_mutable(0, data_start))
-            file.write(schema_bytes)
+            file.write(schema_stored)
             pad = data_start - (_fmt.SCHEMA_OFFSET + schema_size)
             if pad:
                 file.write(b"\x00" * pad)
@@ -166,11 +177,11 @@ class ChunkWriter:
         *,
         passphrase: Union[str, bytes, None] = None,
     ) -> "ChunkWriter":
-        from .reader import _read_header_and_schema  # local import avoids a cycle
+        from .reader import _open_header_schema  # local import avoids a cycle
 
         file = Path(path).open("r+b")
         try:
-            header, schema = _read_header_and_schema(file)
+            header, schema, master = _open_header_schema(file, passphrase)
             file_size = os.fstat(file.fileno()).st_size
             # Only a clean chunk (committed tail == file size) can be appended to.
             if header.tail_offset is None:
@@ -178,18 +189,9 @@ class ChunkWriter:
                     "chunk is not in a clean state (header tail_offset != file "
                     "size); call coldcrate.repair() before appending"
                 )
-            master = None
-            if header.encryption != 0:
-                if passphrase is None:
-                    raise EncryptionError(
-                        "chunk is encrypted; open_append requires the passphrase"
-                    )
-                master = _crypto.derive_master(
-                    passphrase,
-                    header.kdf_salt,
-                    log2n=header.kdf_log2n,
-                    r=header.kdf_r,
-                    p=header.kdf_p,
+            if header.encryption != 0 and master is None:
+                raise EncryptionError(
+                    "chunk is encrypted; open_append requires the passphrase"
                 )
             file.seek(file_size)
             return cls(
@@ -363,10 +365,10 @@ def repair(path: Union[str, os.PathLike]) -> RepairResult:
     Note: this keeps the longest *valid prefix*.  If corruption sits in the
     middle of the chunk, everything after it is discarded.
     """
-    from .reader import _read_header_and_schema
+    from .reader import _read_header
 
     with Path(path).open("r+b") as file:
-        header, _schema = _read_header_and_schema(file)
+        header = _read_header(file)  # repair is keyless: it never touches the schema
         fileno = file.fileno()
         file_size = os.fstat(fileno).st_size
         data_start = header.data_start

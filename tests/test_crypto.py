@@ -31,14 +31,17 @@ def test_encrypt_requires_passphrase(tmp_path):
         cc.ChunkWriter.create(tmp_path / "x.coldcrate", schema(), encryption="aes-256-xts")
 
 
-def test_keyless_open_allows_inspection(tmp_path):
+def test_keyless_open_hides_schema_but_allows_raw(tmp_path):
     path = tmp_path / "e.coldcrate"
     with cc.ChunkWriter.create(
         path, schema(), encryption="aes-256-xts", passphrase="pw"
     ) as w:
         off = w.append(b"rid-1", {"secret": "top", "blob": b"data"}).offset
     with cc.ChunkReader.open(path) as r:  # no passphrase
-        assert r.schema.fields[0].name == "secret"
+        # schema is encrypted alongside the data: structure stays hidden
+        assert r.schema is None
+        # header, resource_id, and stored bytes remain accessible
+        assert r.header.encryption == 1
         raws = list(r.scan_raw())
         assert raws[0].resource_id == b"rid-1"
         assert raws[0].encrypted and raws[0].checksum_ok is True
@@ -46,15 +49,35 @@ def test_keyless_open_allows_inspection(tmp_path):
             r.read_at(off)  # field decode needs the key
 
 
-def test_wrong_passphrase_fails_cleanly(tmp_path):
+def test_schema_bytes_not_in_cleartext(tmp_path):
+    """Field names must not appear in cleartext on disk for an encrypted chunk."""
+    path = tmp_path / "e.coldcrate"
+    with cc.ChunkWriter.create(
+        path,
+        cc.Schema(fields=[cc.Field("patient_ssn", "utf8"), cc.Field("blob", "bytes")]),
+        encryption="aes-256-xts", passphrase="pw",
+    ) as w:
+        w.append(b"k", {"patient_ssn": "x", "blob": b"y"})
+    raw = path.read_bytes()
+    assert b"patient_ssn" not in raw
+    # but a plaintext chunk *does* expose the schema (self-description)
+    ppath = tmp_path / "p.coldcrate"
+    with cc.ChunkWriter.create(
+        ppath, cc.Schema(fields=[cc.Field("patient_ssn", "utf8"), cc.Field("blob", "bytes")])
+    ) as w:
+        w.append(b"k", {"patient_ssn": "x", "blob": b"y"})
+    assert b"patient_ssn" in ppath.read_bytes()
+
+
+def test_wrong_passphrase_fails_fast_at_open(tmp_path):
     path = tmp_path / "e.coldcrate"
     with cc.ChunkWriter.create(
         path, schema(), encryption="aes-256-xts", passphrase="right"
     ) as w:
-        off = w.append(b"k", {"secret": "top", "blob": b"x" * 200}).offset
-    with cc.ChunkReader.open(path, passphrase="wrong") as r:
-        with pytest.raises(cc.ColdCrateError):
-            r.read_at(off)
+        w.append(b"k", {"secret": "top", "blob": b"x" * 200})
+    # schema fails to decrypt -> open() itself rejects the wrong passphrase
+    with pytest.raises(cc.ColdCrateError):
+        cc.ChunkReader.open(path, passphrase="wrong")
 
 
 def test_salt_makes_ciphertext_differ(tmp_path):

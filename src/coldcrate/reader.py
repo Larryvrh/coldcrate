@@ -102,16 +102,7 @@ class ChunkReader:
     ) -> "ChunkReader":
         file = Path(path).open("rb")
         try:
-            header, schema = _read_header_and_schema(file)
-            master = None
-            if header.encryption != 0 and passphrase is not None:
-                master = _crypto.derive_master(
-                    passphrase,
-                    header.kdf_salt,
-                    log2n=header.kdf_log2n,
-                    r=header.kdf_r,
-                    p=header.kdf_p,
-                )
+            header, schema, master = _open_header_schema(file, passphrase)
             mm = None
             if mmap and os.fstat(file.fileno()).st_size > 0:
                 mm = _mmap.mmap(file.fileno(), 0, access=_mmap.ACCESS_READ)
@@ -125,7 +116,9 @@ class ChunkReader:
         return self._header
 
     @property
-    def schema(self) -> Schema:
+    def schema(self) -> Optional[Schema]:
+        """The row schema, or ``None`` if the chunk is encrypted and was opened
+        without the passphrase (the schema is encrypted alongside the data)."""
         return self._schema
 
     # ------------------------------------------------------------------ #
@@ -148,6 +141,10 @@ class ChunkReader:
     # decode pipeline (stored payload -> row dict)
     # ------------------------------------------------------------------ #
     def _decode(self, offset: int, flags: int, stored) -> Dict[str, Any]:
+        if self._schema is None:
+            raise EncryptionError(
+                "chunk schema is encrypted; reopen with the passphrase to decode entries"
+            )
         blob = stored
         if flags & _fmt.FLAG_ENCRYPTED:
             if self._master_view is None:
@@ -279,19 +276,61 @@ class ChunkReader:
         self.close()
 
 
-def _read_header_and_schema(file) -> "tuple[_fmt.ChunkHeader, Schema]":
+def _read_header(file) -> _fmt.ChunkHeader:
+    """Parse just the 128-byte header (cleartext; no schema, no key needed)."""
     file.seek(0)
     raw = file.read(_fmt.HEADER_SIZE)
     file_size = os.fstat(file.fileno()).st_size
-    header = _fmt.parse_header(raw, file_size)
+    return _fmt.parse_header(raw, file_size)
+
+
+def _open_header_schema(file, passphrase):
+    """Read header, derive the master key (if encrypted + passphrase), and read
+    the schema — decrypting it when the chunk is encrypted.
+
+    Returns ``(header, schema_or_None, master_or_None)``.  ``schema`` is ``None``
+    only for an encrypted chunk opened without a passphrase: the schema is
+    encrypted alongside the data, so without the key the structure stays hidden
+    (header, resource_id, and stored bytes remain accessible).
+    """
+    from .errors import InvalidChunkError
+
+    header = _read_header(file)
+
+    master = None
+    if header.encryption != 0 and passphrase is not None:
+        master = _crypto.derive_master(
+            passphrase,
+            header.kdf_salt,
+            log2n=header.kdf_log2n,
+            r=header.kdf_r,
+            p=header.kdf_p,
+        )
+
     file.seek(_fmt.SCHEMA_OFFSET)
     schema_bytes = file.read(header.schema_size)
     if len(schema_bytes) != header.schema_size:
-        from .errors import InvalidChunkError
-
         raise InvalidChunkError("schema block is truncated")
-    schema = Schema.from_json_bytes(schema_bytes)
-    return header, schema
+
+    if header.encryption == 0:
+        return header, Schema.from_json_bytes(schema_bytes), None
+
+    if master is None:
+        return header, None, None  # encrypted schema, no key -> structure hidden
+
+    # The schema is encrypted at the fixed pseudo-offset SCHEMA_OFFSET, reusing
+    # the per-unit key scheme.  A wrong passphrase yields garbage that fails to
+    # parse -> we surface that as a clean "wrong passphrase" at open() time.
+    try:
+        plain = _crypto.decrypt_payload(bytes(master), _fmt.SCHEMA_OFFSET, schema_bytes)
+        schema = Schema.from_json_bytes(plain)
+    except EncryptionError:
+        raise
+    except Exception:
+        raise EncryptionError(
+            "could not decode schema (wrong passphrase or corrupted header)"
+        ) from None
+    return header, schema, master
 
 
 __all__ = ["ChunkReader", "Entry", "RawEntry"]

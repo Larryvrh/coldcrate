@@ -89,9 +89,12 @@ with cc.ChunkReader.open("secret.coldcrate", passphrase="correct horse") as r:
     entry = r.read_at(off)            # decrypted transparently
 ```
 
-Opening **without** the passphrase still works for header/schema inspection,
-`resource_id`, integrity checks, and `scan_raw()` (stored bytes) — only field
-decoding needs the key.
+When a chunk is encrypted, its **schema is encrypted too** — field names and
+types are as sensitive as the values. Opening **without** the passphrase still
+works for header inspection, `resource_id`, integrity checks, and `scan_raw()`
+(stored bytes); the schema (`reader.schema` is `None`) and decoded fields need
+the key. A wrong passphrase is rejected at `open()` time, because the schema
+fails to decrypt.
 
 > **Threat model:** AES-256-XTS provides confidentiality, not authentication
 > (the payload length is preserved, leaving nowhere to store a MAC). The XXH64
