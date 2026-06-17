@@ -169,6 +169,13 @@ and run roughly one writer per core (or per machine).
 Keyless `scan_raw()` (integrity patrol) runs at ~320k entries/s regardless of
 compression/encryption, so a whole archive can be checksum-verified without keys.
 
+With thousands of chunks, open readers lazily and close them promptly: each open
+`ChunkReader` holds one file descriptor and one mmap, so the manifest-driven
+pattern (open the target chunk, `read_at`, close) keeps the working set small and
+well under the process fd limit. `read_at` is stateless and positional, so a
+single reader can also be shared across threads. Pass `mmap=False` if you must
+keep many readers open under a tight fd budget.
+
 Measure on your own hardware:
 
 ```bash
