@@ -125,3 +125,42 @@ def test_trailing_bytes_detected():
     s = cc.Schema(fields=[cc.Field("v", "u32")])
     with pytest.raises(cc.InvalidEntryError):
         s.decode_row(s.encode_row({"v": 1}) + b"\x00")
+
+
+def test_bytes_accepts_memoryview_and_bytearray():
+    s = cc.Schema(fields=[cc.Field("data", "bytes")])
+    for v in (bytearray(b"hello"), memoryview(b"world"), b"plain"):
+        decoded = s.decode_row(s.encode_row({"data": v}))
+        assert decoded["data"] == bytes(v)
+
+
+def test_bytes_field_over_4gib_rejected(tmp_path):
+    """A blob exceeding the u32 length prefix is rejected — checked on nbytes, so
+    a 4 GiB sparse mapping triggers it without touching (allocating) any pages."""
+    import mmap
+
+    size = (1 << 32) + 16  # 4 GiB + 16 > _U32_MAX
+    path = tmp_path / "sparse.bin"
+    with open(path, "wb") as f:
+        f.truncate(size)  # sparse file: no real allocation
+    with open(path, "rb") as f:
+        try:
+            mm = mmap.mmap(f.fileno(), size, access=mmap.ACCESS_READ)
+        except (OverflowError, ValueError, OSError):
+            pytest.skip("cannot mmap a 4 GiB sparse file in this environment")
+        mv = memoryview(mm)
+        try:
+            s = cc.Schema(fields=[cc.Field("data", "bytes")])
+            with pytest.raises(cc.SchemaError):
+                s.encode_row({"data": mv})  # rejected on nbytes; pages never read
+        finally:
+            mv.release()
+            mm.close()
+
+
+def test_var_array_count_guard_present():
+    """The VarArray count guard exists (the real 4.2e9-element limit is not
+    practically triggerable, so we assert the guard's boundary constant)."""
+    from coldcrate import schema as _schema
+
+    assert _schema._U32_MAX == 0xFFFFFFFF

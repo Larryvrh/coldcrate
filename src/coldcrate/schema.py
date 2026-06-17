@@ -327,11 +327,13 @@ def _encode_primitive(t: str, v: Any, out: bytearray, where: str) -> None:
     elif t == "bytes":
         if not isinstance(v, (bytes, bytearray, memoryview)):
             raise SchemaError(f"field {where!r} expects bytes, got {type(v).__name__}")
-        b = bytes(v)
-        if len(b) > _U32_MAX:
-            raise SchemaError(f"field {where!r} bytes too long ({len(b)})")
-        out += _U32.pack(len(b))
-        out += b
+        # Check the length before materialising, so an over-size blob is rejected
+        # without first copying gigabytes.
+        n = v.nbytes if isinstance(v, memoryview) else len(v)
+        if n > _U32_MAX:
+            raise SchemaError(f"field {where!r} bytes too long ({n} bytes > 4 GiB limit)")
+        out += _U32.pack(n)
+        out += v
     elif t == "utf8":
         if not isinstance(v, str):
             raise SchemaError(f"field {where!r} expects str, got {type(v).__name__}")
