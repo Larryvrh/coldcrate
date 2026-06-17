@@ -1,0 +1,189 @@
+"""Per-entry payload encryption (AES-256-XTS), keyed by a passphrase.
+
+Design (mirrors the approach validated in ``reference/bsx.py``):
+
+* The passphrase is the *only* secret the caller supplies.  A random 16-byte
+  salt and the scrypt cost parameters live in the chunk header, so the file
+  fully describes how to re-derive its own key.  Two chunks with the same
+  passphrase get different salts -> different master keys -> no cross-chunk
+  ciphertext correlation.
+* ``master_key = scrypt(passphrase, salt, N, r, p)`` (32 bytes).
+* Each entry's payload is split into 64 KiB units.  For an entry whose preamble
+  sits at absolute ``entry_offset``, unit ``i`` is encrypted under
+  ``unit_key = BLAKE2b(entry_offset ‖ i, key=master_key, person=...)`` (64 bytes
+  = two AES-256 subkeys).  Because ``entry_offset`` is globally unique within a
+  chunk, no two units ever share a key.
+* AES-256-XTS is length-preserving, so the stored payload length equals the
+  plaintext length and the preamble needs no extra field.  The final unit, if
+  shorter than one AES block, falls back to AES-256-CTR (XTS needs >= 16 bytes).
+
+This layer provides confidentiality only, not authentication — identical to a
+full-disk encryption threat model.  Integrity against random corruption comes
+from the XXH64 checksum; defence against active tampering must be layered on top
+by the caller (e.g. an HMAC over the chunk).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import hashlib
+from typing import Union
+
+from .errors import EncryptionError
+
+# Fixed per-chunk crypto parameters.
+UNIT_SIZE = 1 << 16  # 64 KiB; matches bsx.py's measured throughput sweet spot.
+DEFAULT_LOG2N = 15   # scrypt N = 2**15
+DEFAULT_R = 8
+DEFAULT_P = 1
+_PERSON = b"coldcrt-ekey\x00\x00\x00\x00"  # BLAKE2b personalisation, exactly 16 bytes
+
+assert len(_PERSON) == 16
+
+_Bytes = Union[bytes, bytearray, memoryview]
+
+
+# --------------------------------------------------------------------------- #
+# best-effort memory hygiene (no-op where libc/mlock is unavailable)
+# --------------------------------------------------------------------------- #
+try:
+    _libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+except Exception:  # pragma: no cover - platform dependent
+    _libc = None
+
+
+def _addr(buf: bytearray) -> int:
+    return ctypes.addressof((ctypes.c_char * len(buf)).from_buffer(buf))
+
+
+def mlock(buf: bytearray) -> bool:
+    if _libc is None or len(buf) == 0:
+        return False
+    try:
+        return _libc.mlock(_addr(buf), len(buf)) == 0
+    except Exception:  # pragma: no cover
+        return False
+
+
+def munlock(buf: bytearray) -> None:
+    if _libc is None or len(buf) == 0:
+        return
+    try:
+        _libc.munlock(_addr(buf), len(buf))
+    except Exception:  # pragma: no cover
+        pass
+
+
+def wipe(buf: bytearray) -> None:
+    if len(buf) == 0:
+        return
+    ctypes.memset(_addr(buf), 0, len(buf))
+
+
+# --------------------------------------------------------------------------- #
+# key derivation
+# --------------------------------------------------------------------------- #
+def as_passphrase_bytes(passphrase: Union[str, bytes, bytearray]) -> bytes:
+    if isinstance(passphrase, str):
+        return passphrase.encode("utf-8")
+    if isinstance(passphrase, (bytes, bytearray)):
+        return bytes(passphrase)
+    raise EncryptionError("passphrase must be str or bytes")
+
+
+def derive_master(
+    passphrase: Union[str, bytes, bytearray],
+    salt: bytes,
+    *,
+    log2n: int = DEFAULT_LOG2N,
+    r: int = DEFAULT_R,
+    p: int = DEFAULT_P,
+) -> bytearray:
+    """Derive the 32-byte master key; mlock it so it resists being swapped out."""
+    pw = as_passphrase_bytes(passphrase)
+    n = 1 << log2n
+    maxmem = 128 * r * n * 2 + (1 << 20)
+    dk = hashlib.scrypt(pw, salt=salt, n=n, r=r, p=p, maxmem=maxmem, dklen=32)
+    key = bytearray(dk)
+    mlock(key)
+    return key
+
+
+def _unit_key(master: bytes, entry_offset: int, unit_index: int) -> bytes:
+    data = entry_offset.to_bytes(8, "little") + unit_index.to_bytes(8, "little")
+    return hashlib.blake2b(
+        data, key=master, person=_PERSON, digest_size=64
+    ).digest()
+
+
+# --------------------------------------------------------------------------- #
+# unit cipher
+# --------------------------------------------------------------------------- #
+def _ciphers():
+    try:
+        from cryptography.hazmat.primitives.ciphers import (
+            Cipher,
+            algorithms,
+            modes,
+        )
+    except ImportError:
+        raise EncryptionError(
+            "cryptography backend not installed; run `pip install coldcrate[crypto]`"
+        ) from None
+    return Cipher, algorithms, modes
+
+
+def _process_unit(key64: bytes, unit_index: int, data: bytes, encrypt: bool) -> bytes:
+    n = len(data)
+    if n == 0:
+        return b""
+    Cipher, algorithms, modes = _ciphers()
+    tweak = unit_index.to_bytes(16, "little")
+    if n >= 16:
+        cipher = Cipher(algorithms.AES(key64), modes.XTS(tweak))
+    else:
+        # XTS needs a full block; the trailing sub-block uses CTR (length-preserving).
+        cipher = Cipher(algorithms.AES(key64[:32]), modes.CTR(tweak))
+    op = cipher.encryptor() if encrypt else cipher.decryptor()
+    return op.update(data) + op.finalize()
+
+
+def _transform(master: bytes, entry_offset: int, data: _Bytes, encrypt: bool) -> bytes:
+    data = bytes(data)
+    out = bytearray(len(data))
+    pos = 0
+    i = 0
+    while pos < len(data):
+        unit = data[pos : pos + UNIT_SIZE]
+        out[pos : pos + len(unit)] = _process_unit(
+            _unit_key(master, entry_offset, i), i, unit, encrypt
+        )
+        pos += len(unit)
+        i += 1
+    return bytes(out)
+
+
+def encrypt_payload(master: bytes, entry_offset: int, plaintext: _Bytes) -> bytes:
+    """Encrypt a payload; output length equals input length."""
+    return _transform(master, entry_offset, plaintext, encrypt=True)
+
+
+def decrypt_payload(master: bytes, entry_offset: int, ciphertext: _Bytes) -> bytes:
+    """Inverse of :func:`encrypt_payload`."""
+    return _transform(master, entry_offset, ciphertext, encrypt=False)
+
+
+__all__ = [
+    "UNIT_SIZE",
+    "DEFAULT_LOG2N",
+    "DEFAULT_R",
+    "DEFAULT_P",
+    "mlock",
+    "munlock",
+    "wipe",
+    "as_passphrase_bytes",
+    "derive_master",
+    "encrypt_payload",
+    "decrypt_payload",
+]

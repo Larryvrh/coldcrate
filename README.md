@@ -1,0 +1,134 @@
+# ColdCrate
+
+A row-wise, **self-describing**, single-file **cold-storage** format for Python.
+
+A *chunk* is an append-only stream: a fixed header, an embedded JSON schema that
+fully describes every row, then a sequence of length-prefixed entries. Payloads
+can be **per-entry compressed** (LZ4 / Zstd) and **encrypted** (AES-256-XTS,
+derived from a passphrase). It is designed for datasets where each unit is a
+structured row plus a heavy blob — images, embeddings, documents — that you want
+to archive once and sample / read back by offset later.
+
+ColdCrate deliberately does **not** include an index. Fast lookup is the
+caller's job: keep an external manifest of `(resource_id, offset, …)` built from
+the `AppendResult` of each append (or rebuilt by a full `scan()`). Without a
+manifest the `resource_id` carries no semantics, so an index inside the file
+would be redundant; with one, the offset already lives in the manifest. The
+format stays a clean byte container.
+
+## Install
+
+```bash
+pip install coldcrate            # core (xxhash checksums only)
+pip install coldcrate[zstd]      # + Zstd compression
+pip install coldcrate[lz4]       # + LZ4 compression
+pip install coldcrate[crypto]    # + AES-256-XTS encryption
+pip install coldcrate[all]       # everything
+```
+
+Compression and encryption backends are optional and imported lazily; using one
+that isn't installed raises a clear error.
+
+## Quick start
+
+```python
+import coldcrate as cc
+
+schema = cc.Schema(
+    description="image dataset",
+    fields=[
+        cc.Field("source",     "utf8", description="origin URL"),
+        cc.Field("category",   "utf8"),
+        cc.Field("dimensions", cc.Struct([
+            cc.Field("width",  "u32"),
+            cc.Field("height", "u32"),
+        ])),
+        cc.Field("tags",       cc.VarArray("utf8")),
+        cc.Field("embedding",  cc.FixedArray("f32", 768), nullable=True),
+        cc.Field("image_data", "bytes"),
+    ],
+)
+
+# write
+manifest = []
+with cc.ChunkWriter.create("images.coldcrate", schema, compression="zstd") as w:
+    r = w.append(b"img-001", {
+        "source": "http://example.com/a.jpg",
+        "category": "cat",
+        "dimensions": {"width": 800, "height": 600},
+        "tags": ["cute", "outdoor"],
+        "embedding": None,
+        "image_data": jpeg_bytes,
+    })
+    manifest.append((b"img-001", r.offset))
+
+# random read via the manifest offset
+with cc.ChunkReader.open("images.coldcrate") as r:
+    entry = r.read_at(manifest[0][1])
+    print(entry.fields["category"], entry.checksum_ok)
+
+    # or sweep everything
+    for entry in r.scan():
+        ...
+```
+
+### Encryption
+
+The passphrase is the only secret you supply. A random salt and scrypt
+parameters are stored in the header, so the file describes how to re-derive its
+own key.
+
+```python
+with cc.ChunkWriter.create(
+    "secret.coldcrate", schema,
+    compression="zstd", encryption="aes-256-xts", passphrase="correct horse",
+) as w:
+    w.append(b"k", {...})
+
+with cc.ChunkReader.open("secret.coldcrate", passphrase="correct horse") as r:
+    entry = r.read_at(off)            # decrypted transparently
+```
+
+Opening **without** the passphrase still works for header/schema inspection,
+`resource_id`, integrity checks, and `scan_raw()` (stored bytes) — only field
+decoding needs the key.
+
+> **Threat model:** AES-256-XTS provides confidentiality, not authentication
+> (the payload length is preserved, leaving nowhere to store a MAC). The XXH64
+> checksum detects *corruption*, not *tampering*. If your threat model includes
+> active modification, layer an HMAC or signature over the chunk yourself.
+
+## Type system
+
+Primitives: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool bytes utf8 uuid timestamp`
+(`timestamp` is Unix microseconds, an `i64`). Composites nest arbitrarily:
+
+| Python helper | meaning |
+| --- | --- |
+| `Struct([Field(...), ...])` | nested record (a `dict` value) |
+| `FixedArray(elem, n)` | fixed-length array (a `list` of `n`) |
+| `VarArray(elem)` | variable-length array (a `list`) |
+
+Any `Field` may be `nullable=True` (value `None`, or omit the key).
+
+Validation is strict: out-of-range integers, wrong Python types, missing
+non-nullable fields, and unknown field names all raise `SchemaError` rather than
+being silently coerced.
+
+## Durability and recovery
+
+`append()` writes the entry and nothing else. The header's `entry_count` /
+`tail_offset` counters are committed on `flush()` / `close()`; `flush(sync=True)`
+adds `fsync`. `tail_offset` is written last and acts as a commit marker:
+
+- A reader trusts the cached counters **only** if `tail_offset == file size`.
+  Otherwise `header.entry_count` and `header.tail_offset` read as `None` —
+  never a misleading stale value.
+- After a crash, `coldcrate.repair(path)` scans the longest valid contiguous run
+  of entries (validated by checksum, no passphrase needed), truncates any
+  trailing partial bytes, and rewrites the counters. `open_append()` refuses to
+  append to a dirty chunk until you do this.
+
+## License
+
+MIT.

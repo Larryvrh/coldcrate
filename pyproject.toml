@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "coldcrate"
+version = "0.1.0"
+description = "Row-wise, self-describing, single-file cold-storage format with per-entry compression and encryption"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "larryvrh", email = "larryvrh@gmail.com" }]
+keywords = ["cold-storage", "archive", "file-format", "append-only", "encryption", "compression"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: System :: Archiving",
+    "Topic :: Security :: Cryptography",
+]
+# xxhash is non-optional: at multi-GB / TB scale a pure-Python checksum would
+# dominate runtime, so the C implementation is a hard requirement.
+dependencies = ["xxhash>=3.0"]
+
+[project.optional-dependencies]
+lz4 = ["lz4>=4.0"]
+zstd = ["zstandard>=0.21"]
+crypto = ["cryptography>=41"]
+all = ["lz4>=4.0", "zstandard>=0.21", "cryptography>=41"]
+dev = ["pytest>=7.0", "lz4>=4.0", "zstandard>=0.21", "cryptography>=41"]
+
+[project.urls]
+Homepage = "https://github.com/larryvrh/coldcrate"
+Repository = "https://github.com/larryvrh/coldcrate"
+Issues = "https://github.com/larryvrh/coldcrate/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/coldcrate"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/coldcrate", "README.md", "LICENSE", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

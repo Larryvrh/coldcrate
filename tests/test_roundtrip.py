@@ -1,0 +1,122 @@
+"""End-to-end write/read across compression and access modes."""
+
+from __future__ import annotations
+
+import pytest
+
+import coldcrate as cc
+
+
+def simple_schema():
+    return cc.Schema(fields=[
+        cc.Field("category", "utf8"),
+        cc.Field("width", "u32"),
+        cc.Field("blob", "bytes"),
+    ])
+
+
+def make_rows(n):
+    return [
+        (f"id-{i:05d}".encode(), {
+            "category": ["cat", "dog", "bird"][i % 3],
+            "width": i * 7,
+            "blob": (b"x" * (i % 50)) + bytes([i & 0xFF]),
+        })
+        for i in range(n)
+    ]
+
+
+@pytest.mark.parametrize("compression", ["none", "lz4", "zstd"])
+def test_roundtrip_compression(tmp_path, compression):
+    path = tmp_path / "c.coldcrate"
+    rows = make_rows(200)
+    offsets = {}
+    with cc.ChunkWriter.create(path, simple_schema(), compression=compression) as w:
+        for rid, row in rows:
+            offsets[rid] = w.append(rid, row).offset
+
+    with cc.ChunkReader.open(path) as r:
+        assert r.header.entry_count == 200
+        # random access by offset
+        for rid, row in rows:
+            e = r.read_at(offsets[rid])
+            assert e.resource_id == rid
+            assert e.fields == row
+            assert e.checksum_ok is True
+        # full scan, in order
+        scanned = list(r.scan())
+        assert [e.resource_id for e in scanned] == [rid for rid, _ in rows]
+        assert all(e.checksum_ok for e in scanned)
+
+
+def test_mmap_vs_pread_consistency(tmp_path):
+    path = tmp_path / "m.coldcrate"
+    rows = make_rows(50)
+    with cc.ChunkWriter.create(path, simple_schema(), compression="zstd") as w:
+        offs = [w.append(rid, row).offset for rid, row in rows]
+
+    with cc.ChunkReader.open(path, mmap=True) as rm, \
+         cc.ChunkReader.open(path, mmap=False) as rp:
+        for off in offs:
+            assert rm.read_at(off).fields == rp.read_at(off).fields
+
+
+def test_scan_verify_false_sets_checksum_none(tmp_path):
+    path = tmp_path / "v.coldcrate"
+    with cc.ChunkWriter.create(path, simple_schema()) as w:
+        w.append(b"k", {"category": "x", "width": 1, "blob": b"y"})
+    with cc.ChunkReader.open(path) as r:
+        (e,) = list(r.scan(verify=False))
+        assert e.checksum_ok is None
+        assert e.fields["category"] == "x"
+
+
+def test_per_entry_compress_optout(tmp_path):
+    path = tmp_path / "o.coldcrate"
+    with cc.ChunkWriter.create(path, simple_schema(), compression="zstd") as w:
+        a = w.append(b"compressed", {"category": "a", "width": 1, "blob": b"z" * 1000})
+        w.append(b"raw", {"category": "b", "width": 2, "blob": b"q" * 1000}, compress=False)
+    with cc.ChunkReader.open(path) as r:
+        comp = r.read_at(a.offset)
+        assert comp.compressed
+        raws = {e.resource_id: e for e in r.scan_raw()}
+        assert raws[b"compressed"].compressed
+        assert not raws[b"raw"].compressed
+
+
+def test_compress_without_algorithm_raises(tmp_path):
+    path = tmp_path / "n.coldcrate"
+    with cc.ChunkWriter.create(path, simple_schema(), compression="none") as w:
+        with pytest.raises(cc.CompressionError):
+            w.append(b"k", {"category": "x", "width": 1, "blob": b"y"}, compress=True)
+
+
+def test_rid_length_bounds(tmp_path):
+    path = tmp_path / "r.coldcrate"
+    with cc.ChunkWriter.create(path, simple_schema()) as w:
+        with pytest.raises(ValueError):
+            w.append(b"", {"category": "x", "width": 1, "blob": b"y"})
+        with pytest.raises(ValueError):
+            w.append(b"x" * 513, {"category": "x", "width": 1, "blob": b"y"})
+        w.append(b"x" * 512, {"category": "x", "width": 1, "blob": b"y"})  # ok
+
+
+def test_open_append(tmp_path):
+    path = tmp_path / "a.coldcrate"
+    with cc.ChunkWriter.create(path, simple_schema()) as w:
+        o1 = w.append(b"first", {"category": "a", "width": 1, "blob": b"1"}).offset
+    with cc.ChunkWriter.open_append(path) as w:
+        assert w.entry_count == 1
+        o2 = w.append(b"second", {"category": "b", "width": 2, "blob": b"2"}).offset
+    assert o2 > o1
+    with cc.ChunkReader.open(path) as r:
+        assert r.header.entry_count == 2
+        assert r.read_at(o2).resource_id == b"second"
+
+
+def test_tombstone_flag(tmp_path):
+    path = tmp_path / "t.coldcrate"
+    with cc.ChunkWriter.create(path, simple_schema()) as w:
+        off = w.append(b"dead", {"category": "x", "width": 1, "blob": b"y"}, tombstone=True).offset
+    with cc.ChunkReader.open(path) as r:
+        assert r.read_at(off).tombstone
