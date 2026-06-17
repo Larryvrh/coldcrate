@@ -114,6 +114,55 @@ def test_open_append(tmp_path):
         assert r.read_at(o2).resource_id == b"second"
 
 
+def test_complex_nested_roundtrip_full_pipeline(tmp_path):
+    """A deeply/widely nested row survives the full encode -> compress ->
+    encrypt -> decrypt -> decompress -> decode pipeline byte-exactly."""
+    schema = cc.Schema(fields=[
+        cc.Field("id", "u64"),
+        cc.Field("meta", cc.Struct([
+            cc.Field("source", "utf8"),
+            cc.Field("dims", cc.Struct([cc.Field("w", "u32"), cc.Field("h", "u32")])),
+        ])),
+        cc.Field("embedding", cc.FixedArray("f32", 8), nullable=True),
+        cc.Field("records", cc.VarArray(cc.Struct([
+            cc.Field("name", "utf8"),
+            cc.Field("score", "f64"),
+            cc.Field("flags", cc.VarArray("u8")),
+            cc.Field("blobs", cc.VarArray("bytes")),
+        ]))),
+    ])
+    rows = []
+    for i in range(60):
+        rows.append((f"r{i}".encode(), {
+            "id": i,
+            "meta": {"source": f"http://s/{i}", "dims": {"w": 100 + i, "h": 200 + i}},
+            # None on some rows exercises the nullable path
+            "embedding": None if i % 3 == 0 else [float(k) for k in range(8)],
+            "records": [
+                {
+                    "name": f"rec{j}",
+                    "score": j / 4,  # multiples of 0.25 -> exact in f64
+                    "flags": [j % 256, (j * 2) % 256],
+                    "blobs": [bytes([j & 0xFF]) * (j % 5)],
+                }
+                for j in range(i % 7)  # variable-length nesting, incl. empty
+            ],
+        }))
+
+    for comp, enc, pw in [("none", "none", None), ("zstd", "aes-256-xts", "pw")]:
+        path = tmp_path / f"complex-{comp}-{enc}.coldcrate"
+        offs = []
+        with cc.ChunkWriter.create(path, schema, compression=comp, encryption=enc, passphrase=pw) as w:
+            for rid, row in rows:
+                offs.append(w.append(rid, row).offset)
+        with cc.ChunkReader.open(path, passphrase=pw) as r:
+            for (rid, row), off in zip(rows, offs):
+                e = r.read_at(off)
+                assert e.resource_id == rid
+                assert e.fields == row  # exact deep equality across all nesting
+            assert [e.fields for e in r.scan()] == [row for _, row in rows]
+
+
 def test_tombstone_flag(tmp_path):
     path = tmp_path / "t.coldcrate"
     with cc.ChunkWriter.create(path, simple_schema()) as w:
