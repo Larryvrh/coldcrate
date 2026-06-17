@@ -92,6 +92,16 @@ def as_passphrase_bytes(passphrase: Union[str, bytes, bytearray]) -> bytes:
     raise EncryptionError("passphrase must be str or bytes")
 
 
+def validate_kdf_params(log2n: int, r: int, p: int) -> None:
+    """Reject scrypt parameters that don't fit the header's u8 fields or are
+    nonsensical.  Each of log2n / r / p is stored as a single byte."""
+    for name, value in (("log2n", log2n), ("r", r), ("p", p)):
+        if not isinstance(value, int) or not (0 <= value <= 255):
+            raise EncryptionError(f"kdf {name} must be an int in 0..255, got {value!r}")
+    if log2n < 1 or r < 1 or p < 1:
+        raise EncryptionError("kdf log2n, r, p must each be >= 1")
+
+
 def derive_master(
     passphrase: Union[str, bytes, bytearray],
     salt: bytes,
@@ -120,18 +130,25 @@ def _unit_key(master: bytes, entry_offset: int, unit_index: int) -> bytes:
 # --------------------------------------------------------------------------- #
 # unit cipher
 # --------------------------------------------------------------------------- #
+_CIPHERS = None
+
+
 def _ciphers():
-    try:
-        from cryptography.hazmat.primitives.ciphers import (
-            Cipher,
-            algorithms,
-            modes,
-        )
-    except ImportError:
-        raise EncryptionError(
-            "cryptography backend not installed; run `pip install coldcrate[crypto]`"
-        ) from None
-    return Cipher, algorithms, modes
+    # Resolve the backend once; this sits in the per-unit hot path.
+    global _CIPHERS
+    if _CIPHERS is None:
+        try:
+            from cryptography.hazmat.primitives.ciphers import (
+                Cipher,
+                algorithms,
+                modes,
+            )
+        except ImportError:
+            raise EncryptionError(
+                "cryptography backend not installed; run `pip install coldcrate[crypto]`"
+            ) from None
+        _CIPHERS = (Cipher, algorithms, modes)
+    return _CIPHERS
 
 
 def _process_unit(key64: bytes, unit_index: int, data: bytes, encrypt: bool) -> bytes:
@@ -151,17 +168,24 @@ def _process_unit(key64: bytes, unit_index: int, data: bytes, encrypt: bool) -> 
 
 def _transform(master: bytes, entry_offset: int, data: _Bytes, encrypt: bool) -> bytes:
     data = bytes(data)
-    out = bytearray(len(data))
+    n = len(data)
+    if n == 0:
+        return b""
+    # Fast path for the common single-unit payload (<= 64 KiB): no intermediate
+    # buffer, one key derivation, one cipher.
+    if n <= UNIT_SIZE:
+        return _process_unit(_unit_key(master, entry_offset, 0), 0, data, encrypt)
+    parts = []
     pos = 0
     i = 0
-    while pos < len(data):
+    while pos < n:
         unit = data[pos : pos + UNIT_SIZE]
-        out[pos : pos + len(unit)] = _process_unit(
-            _unit_key(master, entry_offset, i), i, unit, encrypt
+        parts.append(
+            _process_unit(_unit_key(master, entry_offset, i), i, unit, encrypt)
         )
         pos += len(unit)
         i += 1
-    return bytes(out)
+    return b"".join(parts)
 
 
 def encrypt_payload(master: bytes, entry_offset: int, plaintext: _Bytes) -> bytes:

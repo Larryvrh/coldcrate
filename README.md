@@ -96,6 +96,17 @@ works for header inspection, `resource_id`, integrity checks, and `scan_raw()`
 the key. A wrong passphrase is rejected at `open()` time, because the schema
 fails to decrypt.
 
+For cold storage, consider raising the scrypt cost so offline passphrase
+guessing is proportionally more expensive — the default `(log2n, r, p) =
+(15, 8, 1)` is the interactive-login default, and key derivation happens rarely
+for archival data:
+
+```python
+cc.ChunkWriter.create(
+    path, schema, encryption="aes-256-xts", passphrase=pw, kdf=(18, 8, 1),
+)
+```
+
 > **Threat model:** AES-256-XTS provides confidentiality, not authentication
 > (the payload length is preserved, leaving nowhere to store a MAC). The XXH64
 > checksum detects *corruption*, not *tampering*. If your threat model includes
@@ -131,6 +142,40 @@ adds `fsync`. `tail_offset` is written last and acts as a commit marker:
   of entries (validated by checksum, no passphrase needed), truncates any
   trailing partial bytes, and rewrites the counters. `open_append()` refuses to
   append to a dirty chunk until you do this.
+
+## Performance and scale
+
+ColdCrate is streaming: one entry is in memory at a time for both writing and
+scanning, so memory stays flat regardless of chunk or dataset size, and a single
+chunk can far exceed RAM. Horizontal throughput comes from sharding a dataset
+across many chunks and writing them in parallel processes — each chunk is an
+independent file.
+
+Indicative single-core throughput (20k × 8 KiB random-payload entries, on a
+developer host — your numbers depend on data and hardware):
+
+| pipeline | write | scan | random `read_at` |
+| --- | --- | --- | --- |
+| plain | ~1.0 GiB/s | ~1.5 GiB/s | ~145k ops/s |
+| + zstd | ~480 MiB/s | ~1.2 GiB/s | ~120k ops/s |
+| + AES-256-XTS | ~350 MiB/s | ~430 MiB/s | ~34k ops/s |
+
+Encryption is the dominant per-entry cost (a fresh per-unit key + cipher per
+entry). Since chunks are independent, aggregate write throughput scales with
+cores: on a 22-core host, 8 parallel encrypted + zstd writers reach ~1.4 GiB/s
+aggregate versus ~250 MiB/s for one. For multi-TB datasets, shard across chunks
+and run roughly one writer per core (or per machine).
+
+Keyless `scan_raw()` (integrity patrol) runs at ~320k entries/s regardless of
+compression/encryption, so a whole archive can be checksum-verified without keys.
+
+Measure on your own hardware:
+
+```bash
+python benchmarks/bench.py                          # compression x encryption matrix
+python benchmarks/bench.py --parallel-chunks 16     # multi-process scaling
+python benchmarks/bench.py --stress --target-gb 10  # sustained large write
+```
 
 ## License
 

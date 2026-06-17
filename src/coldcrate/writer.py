@@ -81,9 +81,18 @@ class ChunkWriter:
         compression: str = "none",
         encryption: str = "none",
         passphrase: Union[str, bytes, None] = None,
+        kdf: Optional[Tuple[int, int, int]] = None,
         chunk_id: Optional[_uuid.UUID] = None,
         created_at: Optional[int] = None,
     ) -> "ChunkWriter":
+        """Create a new chunk.
+
+        ``kdf`` overrides the scrypt cost as ``(log2n, r, p)`` (default
+        ``(15, 8, 1)``).  The params are stored in the header, so the file stays
+        self-describing.  For cold storage, where key derivation happens rarely,
+        raising ``log2n`` (e.g. to 17–20) makes offline passphrase guessing
+        proportionally more expensive.
+        """
         if not isinstance(schema, Schema):
             raise TypeError("schema must be a coldcrate.Schema")
 
@@ -100,9 +109,15 @@ class ChunkWriter:
         if enc_id != 0:
             if passphrase is None:
                 raise EncryptionError("encryption requires a passphrase")
+            if kdf is None:
+                log2n, r, p = _crypto.DEFAULT_LOG2N, _crypto.DEFAULT_R, _crypto.DEFAULT_P
+            else:
+                log2n, r, p = kdf
+                _crypto.validate_kdf_params(log2n, r, p)
             salt = os.urandom(16)
-            log2n, r, p = _crypto.DEFAULT_LOG2N, _crypto.DEFAULT_R, _crypto.DEFAULT_P
             master = _crypto.derive_master(passphrase, salt, log2n=log2n, r=r, p=p)
+        elif kdf is not None:
+            raise EncryptionError("kdf is only meaningful when encryption is enabled")
 
         if chunk_id is None:
             chunk_id = _uuid.uuid4()

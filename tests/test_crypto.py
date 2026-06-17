@@ -95,6 +95,31 @@ def test_salt_makes_ciphertext_differ(tmp_path):
     assert stored[0] != stored[1]
 
 
+def test_custom_kdf_params_stored_and_used(tmp_path):
+    path = tmp_path / "e.coldcrate"
+    with cc.ChunkWriter.create(
+        path, schema(), encryption="aes-256-xts", passphrase="pw", kdf=(16, 8, 1)
+    ) as w:
+        off = w.append(b"k", {"secret": "v", "blob": b"d"}).offset
+    with cc.ChunkReader.open(path, passphrase="pw") as r:
+        # header records the chosen cost, and decryption uses it
+        assert (r.header.kdf_log2n, r.header.kdf_r, r.header.kdf_p) == (16, 8, 1)
+        assert r.read_at(off).fields["secret"] == "v"
+
+
+def test_invalid_kdf_rejected(tmp_path):
+    with pytest.raises(cc.EncryptionError):
+        cc.ChunkWriter.create(
+            tmp_path / "x.coldcrate", schema(),
+            encryption="aes-256-xts", passphrase="pw", kdf=(0, 8, 1),
+        )
+
+
+def test_kdf_without_encryption_rejected(tmp_path):
+    with pytest.raises(cc.EncryptionError):
+        cc.ChunkWriter.create(tmp_path / "x.coldcrate", schema(), kdf=(16, 8, 1))
+
+
 def test_open_append_encrypted_needs_passphrase(tmp_path):
     path = tmp_path / "e.coldcrate"
     with cc.ChunkWriter.create(

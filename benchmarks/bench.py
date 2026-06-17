@@ -190,6 +190,60 @@ def stress(args, tmpdir):
         f"(flat RSS over {chunks} chunks confirms streaming write)")
 
 
+def _parallel_worker(task):
+    """One process writes ``n_chunks`` chunks; returns (bytes_written, entries)."""
+    (wid, n_chunks, entries, payload_size, compression, encryption,
+     compressible, tmpdir) = task
+    rng = random.Random(1000 + wid)
+    schema = bench_schema()
+    passphrase = PASSPHRASE if encryption == "on" else None
+    enc_name = "aes-256-xts" if encryption == "on" else "none"
+    base = make_payload(rng, payload_size, compressible)
+    written = 0
+    n = 0
+    for c in range(n_chunks):
+        path = os.path.join(tmpdir, f"par-w{wid}-c{c:04d}.coldcrate")
+        with cc.ChunkWriter.create(
+            path, schema, compression=compression, encryption=enc_name, passphrase=passphrase
+        ) as w:
+            for i in range(entries):
+                payload = (bytes([i & 0xFF]) + base[1:]) if base else b""
+                w.append(f"w{wid}-c{c}-i{i:08d}".encode(), {
+                    "category": ("a", "b", "c")[i % 3], "seq": i, "data": payload})
+                n += 1
+            w.flush(sync=True)
+        written += os.path.getsize(path)
+    return written, n
+
+
+def parallel_chunks(args, tmpdir):
+    """Demonstrate horizontal scaling: N processes each writing chunks at once."""
+    import multiprocessing as mp
+
+    workers = args.parallel_chunks
+    compression = args.compression if args.compression != "matrix" else "zstd"
+    encryption = args.encryption if args.encryption != "matrix" else "on"
+    log(f"PARALLEL: {workers} workers x {args.chunks_per_worker} chunks x "
+        f"{args.entries} entries, comp={compression} enc={encryption} "
+        f"payload={args.payload_size}B")
+
+    tasks = [
+        (wid, args.chunks_per_worker, args.entries, args.payload_size,
+         compression, encryption, args.compressible, tmpdir)
+        for wid in range(workers)
+    ]
+    t0 = time.perf_counter()
+    with mp.Pool(workers) as pool:
+        results = pool.map(_parallel_worker, tasks)
+    dt = time.perf_counter() - t0
+    total_bytes = sum(b for b, _ in results)
+    total_entries = sum(n for _, n in results)
+    log(f"PARALLEL done: {total_bytes/(1<<30):.2f} GiB on disk, {total_entries} entries, "
+        f"{workers*args.chunks_per_worker} chunks in {dt:.1f}s")
+    log(f"  aggregate {(total_bytes/MiB)/dt:.0f} MiB/s on-disk write across {workers} workers "
+        f"(vs ~single-core/chunk; scales with cores)")
+
+
 def main():
     p = argparse.ArgumentParser(description="ColdCrate throughput benchmark")
     p.add_argument("--entries", type=int, default=20000)
@@ -202,6 +256,9 @@ def main():
     p.add_argument("--stress", action="store_true", help="run the large-scale stress writer")
     p.add_argument("--target-gb", type=float, default=2.0)
     p.add_argument("--per-chunk", type=int, default=20000)
+    p.add_argument("--parallel-chunks", type=int, default=0,
+                   help="run N worker processes each writing chunks (scaling demo)")
+    p.add_argument("--chunks-per-worker", type=int, default=2)
     p.add_argument("--tmpdir", default=None)
     args = p.parse_args()
 
@@ -212,6 +269,10 @@ def main():
 
     if args.stress:
         stress(args, tmpdir)
+        return
+
+    if args.parallel_chunks:
+        parallel_chunks(args, tmpdir)
         return
 
     comps = ["none", "lz4", "zstd"] if args.compression == "matrix" else [args.compression]
