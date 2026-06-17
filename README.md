@@ -169,12 +169,16 @@ and run roughly one writer per core (or per machine).
 Keyless `scan_raw()` (integrity patrol) runs at ~320k entries/s regardless of
 compression/encryption, so a whole archive can be checksum-verified without keys.
 
-With thousands of chunks, open readers lazily and close them promptly: each open
-`ChunkReader` holds one file descriptor and one mmap, so the manifest-driven
-pattern (open the target chunk, `read_at`, close) keeps the working set small and
-well under the process fd limit. `read_at` is stateless and positional, so a
-single reader can also be shared across threads. Pass `mmap=False` if you must
-keep many readers open under a tight fd budget.
+Each open `ChunkReader` holds one file descriptor and one mmap — both cheap, so
+pooling thousands of open readers is fine. The only ceilings are configurable
+limits, not real overhead: the `ulimit -n` soft limit (often 1024 by default —
+raise it if you exceed it) and, for mmaps, Linux `vm.max_map_count` (~65k). mmap
+residency is reclaimable page cache, not retained RAM. For **encrypted** chunks,
+keep readers open: `open()` runs scrypt (tens of ms at the default cost, more if
+you raised `log2n`), which dwarfs any fd concern — reusing a reader across reads
+matters far more than closing it. `read_at` is stateless and positional, so one
+reader can be shared across threads. Closing as you go only helps for a one-pass
+sweep over tens of thousands of chunks where you'd rather not raise `ulimit`.
 
 Measure on your own hardware:
 
