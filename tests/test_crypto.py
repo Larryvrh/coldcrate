@@ -13,7 +13,7 @@ def schema():
 
 def test_encrypted_roundtrip(tmp_path):
     path = tmp_path / "e.coldcrate"
-    payload = b"\x00\x01\x02" * 50000  # spans multiple 64 KiB XTS units
+    payload = b"\x00\x01\x02" * 50000  # ~150 KiB, a single XTS unit at the 16 MiB unit size
     with cc.ChunkWriter.create(
         path, schema(), encryption="aes-256-xts", passphrase="pw"
     ) as w:

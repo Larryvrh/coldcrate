@@ -46,11 +46,11 @@ def test_many_small_entries(tmp_path):
         assert count == MANY
 
 
-def test_payload_spans_many_xts_units(tmp_path):
-    """A payload several MB long spans dozens of 64 KiB encryption units."""
+def test_payload_spans_multiple_xts_units(tmp_path):
+    """A payload larger than one XTS unit exercises the multi-unit + tail path."""
     path = tmp_path / "big.coldcrate"
-    size = 8 * 1024 * 1024 + 12345  # not a unit multiple -> exercises the tail unit
-    assert size // _crypto.UNIT_SIZE > 100
+    size = _crypto.UNIT_SIZE + (_crypto.UNIT_SIZE // 4) + 12345  # >1 unit + partial tail
+    assert size // _crypto.UNIT_SIZE >= 1 and size % _crypto.UNIT_SIZE != 0
     payload = os.urandom(size)
     with cc.ChunkWriter.create(
         path, blob_schema(), encryption="aes-256-xts", passphrase="pw"

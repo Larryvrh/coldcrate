@@ -8,8 +8,9 @@ Design (mirrors the approach validated in ``reference/bsx.py``):
   passphrase get different salts -> different master keys -> no cross-chunk
   ciphertext correlation.
 * ``master_key = scrypt(passphrase, salt, N, r, p)`` (32 bytes).
-* Each entry's payload is split into 64 KiB units.  For an entry whose preamble
-  sits at absolute ``entry_offset``, unit ``i`` is encrypted under
+* Each entry's payload is split into 16 MiB units (the XTS maximum; a typical
+  entry is a single unit).  For an entry whose preamble sits at absolute
+  ``entry_offset``, unit ``i`` is encrypted under
   ``unit_key = BLAKE2b(entry_offset ‖ i, key=master_key, person=...)`` (64 bytes
   = two AES-256 subkeys).  Because ``entry_offset`` is globally unique within a
   chunk, no two units ever share a key.
@@ -33,7 +34,15 @@ from typing import Union
 from .errors import EncryptionError
 
 # Fixed per-chunk crypto parameters.
-UNIT_SIZE = 1 << 16  # 64 KiB; matches bsx.py's measured throughput sweet spot.
+# Each entry's payload is encrypted as XTS data units of this size. Unlike a
+# raw byte-stream tool (bsx.py used 64 KiB for intra-stream addressability),
+# ColdCrate always decodes a whole entry — there is no intra-entry random
+# access — so we use the largest standards-compliant XTS data unit (2**20 AES
+# blocks = 16 MiB) to minimise per-unit key-derivation + cipher-construction
+# overhead. A payload <= 16 MiB is a single unit; larger payloads split into
+# 16 MiB units. Changing this value changes the ciphertext (existing encrypted
+# chunks would no longer decrypt).
+UNIT_SIZE = 1 << 24  # 16 MiB (XTS maximum data unit)
 DEFAULT_LOG2N = 15   # scrypt N = 2**15
 DEFAULT_R = 8
 DEFAULT_P = 1
@@ -171,7 +180,7 @@ def _transform(master: bytes, entry_offset: int, data: _Bytes, encrypt: bool) ->
     n = len(data)
     if n == 0:
         return b""
-    # Fast path for the common single-unit payload (<= 64 KiB): no intermediate
+    # Fast path for the common single-unit payload (<= 16 MiB): no intermediate
     # buffer, one key derivation, one cipher.
     if n <= UNIT_SIZE:
         return _process_unit(_unit_key(master, entry_offset, 0), 0, data, encrypt)

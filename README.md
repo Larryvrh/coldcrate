@@ -160,11 +160,18 @@ developer host — your numbers depend on data and hardware):
 | + zstd | ~480 MiB/s | ~1.2 GiB/s | ~120k ops/s |
 | + AES-256-XTS | ~350 MiB/s | ~430 MiB/s | ~34k ops/s |
 
-Encryption is the dominant per-entry cost (a fresh per-unit key + cipher per
-entry). Since chunks are independent, aggregate write throughput scales with
-cores: on a 22-core host, 8 parallel encrypted + zstd writers reach ~1.4 GiB/s
-aggregate versus ~250 MiB/s for one. For multi-TB datasets, shard across chunks
-and run roughly one writer per core (or per machine).
+Encryption is the dominant per-entry cost: a fresh per-unit key + cipher per
+16 MiB XTS unit, so one setup per entry for payloads up to 16 MiB and a handful
+for larger blobs. Since chunks are independent, aggregate write throughput
+scales with cores: on a 22-core host, 8 parallel encrypted + zstd writers reach
+~1.4 GiB/s aggregate versus ~250 MiB/s for one. For multi-TB datasets, shard
+across chunks and run roughly one writer per core (or per machine).
+
+A single entry is processed wholly in memory, so a very large payload (hundreds
+of MB to GB) transiently uses a few times its size in RAM during
+compress/encrypt and decode — ensure headroom for GB-scale blobs. A single
+variable-length field (`bytes`/`utf8`) is capped at ~4 GiB by its u32 length
+prefix; split anything larger across entries.
 
 Keyless `scan_raw()` (integrity patrol) runs at ~320k entries/s regardless of
 compression/encryption, so a whole archive can be checksum-verified without keys.
