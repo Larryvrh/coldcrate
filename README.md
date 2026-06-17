@@ -127,7 +127,10 @@ Any `Field` may be `nullable=True` (value `None`, or omit the key).
 
 Validation is strict: out-of-range integers, wrong Python types, missing
 non-nullable fields, and unknown field names all raise `SchemaError` rather than
-being silently coerced.
+being silently coerced. Nesting is capped at 64 levels and the embedded schema
+block at 8 MiB on read, so a pathological or hostile schema (e.g. from an
+untrusted chunk) raises a clean `SchemaError`/`InvalidChunkError` instead of
+exhausting the stack.
 
 ## Durability and recovery
 

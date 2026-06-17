@@ -296,6 +296,11 @@ def _open_header_schema(file, passphrase):
     from .errors import InvalidChunkError
 
     header = _read_header(file)
+    if header.schema_size > _fmt.MAX_SCHEMA_BYTES:
+        raise InvalidChunkError(
+            f"schema block size {header.schema_size} exceeds the {_fmt.MAX_SCHEMA_BYTES} "
+            "byte limit (refusing to parse a possibly hostile chunk)"
+        )
 
     master = None
     if header.encryption != 0 and passphrase is not None:

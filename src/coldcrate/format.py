@@ -60,6 +60,11 @@ FLAG_ENCRYPTED = 0x0004
 MIN_RID_LEN = 1
 MAX_RID_LEN = 512
 
+# Sanity cap on the embedded schema block when reading a (possibly untrusted)
+# chunk: a real schema is at most kilobytes to low megabytes, so refuse to read
+# and parse a wildly oversized schema_size rather than allocate it.
+MAX_SCHEMA_BYTES = 8 * 1024 * 1024
+
 _IMMUTABLE = struct.Struct("<8sHH16sQIBB16sBBB3s")
 _MUTABLE = struct.Struct("<QQ48s")
 _PREAMBLE = struct.Struct("<IHHQQ")

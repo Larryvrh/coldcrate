@@ -164,3 +164,63 @@ def test_var_array_count_guard_present():
     from coldcrate import schema as _schema
 
     assert _schema._U32_MAX == 0xFFFFFFFF
+
+
+# --- robustness against pathological / hostile nested schemas --------------- #
+def _deep_struct_type(n):
+    t = "u32"
+    for _ in range(n):
+        t = cc.Struct([cc.Field("x", t)])
+    return t
+
+
+def _deep_value(n):
+    v = 1
+    for _ in range(n):
+        v = {"x": v}
+    return v
+
+
+def test_reasonable_nesting_roundtrips():
+    from coldcrate.schema import MAX_SCHEMA_DEPTH
+
+    depth = MAX_SCHEMA_DEPTH - 1  # comfortably within the cap
+    s = cc.Schema(fields=[cc.Field("root", _deep_struct_type(depth))])
+    v = {"root": _deep_value(depth)}
+    assert s.decode_row(s.encode_row(v)) == v
+
+
+def test_deep_schema_construction_raises_clean_error():
+    # must be SchemaError, never a raw RecursionError
+    with pytest.raises(cc.SchemaError):
+        cc.Schema(fields=[cc.Field("root", _deep_struct_type(500))])
+
+
+def test_deep_schema_from_dict_raises_clean_error():
+    t = "u32"
+    for _ in range(500):
+        t = {"struct": [{"name": "x", "type": t}]}
+    with pytest.raises(cc.SchemaError):
+        cc.Schema.from_dict({"version": 1, "fields": [{"name": "root", "type": t}]})
+
+
+def test_deep_schema_from_json_bytes_raises_clean_error():
+    inner = '"u32"'
+    for _ in range(2000):  # deep enough to also stress json.loads recursion
+        inner = '{"struct":[{"name":"x","type":' + inner + "}]}"
+    js = '{"version":1,"fields":[{"name":"root","type":' + inner + "}]}"
+    with pytest.raises(cc.SchemaError):
+        cc.Schema.from_json_bytes(js.encode())
+
+
+def test_oversized_schema_size_rejected_on_open(tmp_path):
+    import struct
+
+    path = tmp_path / "x.coldcrate"
+    with cc.ChunkWriter.create(path, cc.Schema(fields=[cc.Field("v", "u32")])) as w:
+        w.append(b"k", {"v": 1})
+    data = bytearray(path.read_bytes())
+    struct.pack_into("<I", data, 36, 100_000_000)  # schema_size -> 100 MB, over the cap
+    path.write_bytes(bytes(data))
+    with pytest.raises(cc.InvalidChunkError):
+        cc.ChunkReader.open(path)

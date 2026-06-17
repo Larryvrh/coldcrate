@@ -75,6 +75,13 @@ _PRIMITIVES = set(_PRIM_STRUCT) | {"bool", "bytes", "utf8", "uuid"}
 _U32_MAX = 0xFFFFFFFF
 _BIG_ENDIAN = sys.byteorder == "big"
 
+# Cap nesting so a pathological or malicious schema (e.g. thousands of nested
+# structs, possibly from an untrusted chunk header) raises a clean SchemaError
+# instead of a raw RecursionError / stack exhaustion. Real schemas nest a
+# handful of levels; 64 is far beyond any legitimate use and well under Python's
+# recursion limit even with the multi-frame codec recursion.
+MAX_SCHEMA_DEPTH = 64
+
 
 # --------------------------------------------------------------------------- #
 # composite type expressions
@@ -113,7 +120,7 @@ class Schema:
     version: int = 1
 
     def __post_init__(self) -> None:
-        _validate_fields(self.fields)
+        _validate_fields(self.fields, 0)
 
     # -- JSON round-trip ---------------------------------------------------- #
     def to_dict(self) -> Dict[str, Any]:
@@ -128,7 +135,7 @@ class Schema:
         if "fields" not in d or not isinstance(d["fields"], list):
             raise SchemaError("schema must contain a 'fields' list")
         return cls(
-            fields=[_field_from_dict(f) for f in d["fields"]],
+            fields=[_field_from_dict(f, 0) for f in d["fields"]],
             description=d.get("description"),
             version=int(d.get("version", 1)),
         )
@@ -145,6 +152,9 @@ class Schema:
             d = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SchemaError(f"schema block is not valid JSON: {exc}") from exc
+        except RecursionError:
+            # pathologically deep JSON nesting
+            raise SchemaError("schema JSON nests too deeply") from None
         return cls.from_dict(d)
 
     # -- row codec ---------------------------------------------------------- #
@@ -166,7 +176,9 @@ class Schema:
 # --------------------------------------------------------------------------- #
 # schema validation
 # --------------------------------------------------------------------------- #
-def _validate_fields(fields: List[Field]) -> None:
+def _validate_fields(fields: List[Field], depth: int) -> None:
+    if depth > MAX_SCHEMA_DEPTH:
+        raise SchemaError(f"schema nesting exceeds maximum depth {MAX_SCHEMA_DEPTH}")
     if not fields:
         raise SchemaError("schema must define at least one field")
     seen = set()
@@ -178,21 +190,23 @@ def _validate_fields(fields: List[Field]) -> None:
         if f.name in seen:
             raise SchemaError(f"duplicate field name {f.name!r}")
         seen.add(f.name)
-        _validate_type(f.type, f.name)
+        _validate_type(f.type, f.name, depth)
 
 
-def _validate_type(t: TypeExpr, where: str) -> None:
+def _validate_type(t: TypeExpr, where: str, depth: int) -> None:
+    if depth > MAX_SCHEMA_DEPTH:
+        raise SchemaError(f"schema nesting exceeds maximum depth {MAX_SCHEMA_DEPTH}")
     if isinstance(t, str):
         if t not in _PRIMITIVES:
             raise SchemaError(f"unknown primitive type {t!r} at {where!r}")
     elif isinstance(t, FixedArray):
         if not isinstance(t.count, int) or t.count < 1:
             raise SchemaError(f"fixed_array count must be >= 1 at {where!r}")
-        _validate_type(t.elem, where)
+        _validate_type(t.elem, where, depth + 1)
     elif isinstance(t, VarArray):
-        _validate_type(t.elem, where)
+        _validate_type(t.elem, where, depth + 1)
     elif isinstance(t, Struct):
-        _validate_fields(t.fields)
+        _validate_fields(t.fields, depth + 1)
     else:
         raise SchemaError(f"unsupported type expression {t!r} at {where!r}")
 
@@ -212,17 +226,21 @@ def _type_to_json(t: TypeExpr) -> Any:
     raise SchemaError(f"unsupported type expression {t!r}")
 
 
-def _type_from_json(j: Any) -> TypeExpr:
+def _type_from_json(j: Any, depth: int) -> TypeExpr:
+    # Bound recursion while building the tree so deep untrusted JSON raises a
+    # clean SchemaError rather than RecursionError mid-parse.
+    if depth > MAX_SCHEMA_DEPTH:
+        raise SchemaError(f"schema nesting exceeds maximum depth {MAX_SCHEMA_DEPTH}")
     if isinstance(j, str):
         return j
     if isinstance(j, dict):
         if "fixed_array" in j:
             elem, count = j["fixed_array"]
-            return FixedArray(_type_from_json(elem), int(count))
+            return FixedArray(_type_from_json(elem, depth + 1), int(count))
         if "var_array" in j:
-            return VarArray(_type_from_json(j["var_array"]))
+            return VarArray(_type_from_json(j["var_array"], depth + 1))
         if "struct" in j:
-            return Struct([_field_from_dict(f) for f in j["struct"]])
+            return Struct([_field_from_dict(f, depth + 1) for f in j["struct"]])
     raise SchemaError(f"unrecognised type expression in schema JSON: {j!r}")
 
 
@@ -235,12 +253,12 @@ def _field_to_dict(f: Field) -> Dict[str, Any]:
     return d
 
 
-def _field_from_dict(d: Dict[str, Any]) -> Field:
+def _field_from_dict(d: Dict[str, Any], depth: int) -> Field:
     if "name" not in d or "type" not in d:
         raise SchemaError(f"field requires 'name' and 'type': {d!r}")
     return Field(
         name=d["name"],
-        type=_type_from_json(d["type"]),
+        type=_type_from_json(d["type"], depth),
         nullable=bool(d.get("nullable", False)),
         description=d.get("description"),
     )
