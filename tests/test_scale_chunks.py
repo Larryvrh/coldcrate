@@ -13,6 +13,8 @@ import os
 import random
 import threading
 
+import pytest
+
 import coldcrate as cc
 
 N_CHUNKS = 200
@@ -118,6 +120,40 @@ def test_concurrent_threaded_reads_same_reader(tmp_path):
         for t in threads:
             t.join()
     assert not errors
+
+
+def test_exclusive_create_rejects_double_create(tmp_path):
+    path = tmp_path / "c.coldcrate"
+    with cc.ChunkWriter.create(path, small_schema()):
+        pass
+    with pytest.raises(FileExistsError):  # opened with "xb" — exclusive create
+        cc.ChunkWriter.create(path, small_schema())
+
+
+def test_second_writer_is_locked_out(tmp_path):
+    pytest.importorskip("fcntl")  # advisory lock needs flock
+    path = tmp_path / "c.coldcrate"
+    with cc.ChunkWriter.create(path, small_schema()) as w1:
+        w1.append(b"k", {"c": 0, "i": 0})
+        # a concurrent appender on the same (locked) chunk must fail fast
+        with pytest.raises(cc.ColdCrateError):
+            cc.ChunkWriter.open_append(path)
+    # once the first writer releases, appending works again
+    with cc.ChunkWriter.open_append(path) as w2:
+        w2.append(b"k2", {"c": 1, "i": 1})
+    with cc.ChunkReader.open(path) as r:
+        assert sorted(e.resource_id for e in r.scan()) == [b"k", b"k2"]
+
+
+def test_readers_not_blocked_by_writer_lock(tmp_path):
+    pytest.importorskip("fcntl")
+    path = tmp_path / "c.coldcrate"
+    with cc.ChunkWriter.create(path, small_schema()) as w:
+        off = w.append(b"k", {"c": 5, "i": 6}).offset
+        w.flush()
+        # the writer's exclusive lock must not block readers
+        with cc.ChunkReader.open(path) as r:
+            assert r.read_at(off).fields["c"] == 5
 
 
 def test_manifest_free_recovery_at_scale(tmp_path):

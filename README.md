@@ -154,6 +154,16 @@ adds `fsync`. `tail_offset` is written last and acts as a commit marker:
   trailing partial bytes, and rewrites the counters. `open_append()` refuses to
   append to a dirty chunk until you do this.
 
+## Concurrency
+
+One chunk has a single writer: `create()`/`open_append()` take a best-effort
+advisory exclusive lock (`fcntl.flock` where available), so a second writer fails
+fast with a `ColdCrateError` instead of interleaving and corrupting the file.
+`create()` is also an exclusive create (a second `create` raises
+`FileExistsError`). Readers take no lock — many `ChunkReader`s (and threads
+sharing one) can read concurrently, including while a writer appends. Parallelism
+across chunks is unrestricted: each chunk is an independent file.
+
 ## Performance and scale
 
 ColdCrate is streaming: one entry is in memory at a time for both writing and

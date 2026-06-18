@@ -167,6 +167,7 @@ class ChunkWriter:
 
         file = Path(path).open("xb")
         try:
+            _lock_exclusive(file)
             file.write(
                 _fmt.pack_immutable(
                     chunk_id=chunk_id,
@@ -210,6 +211,7 @@ class ChunkWriter:
 
         file = Path(path).open("r+b")
         try:
+            _lock_exclusive(file)
             header, schema, master = _open_header_schema(file, passphrase)
             file_size = os.fstat(file.fileno()).st_size
             # Only a clean chunk (committed tail == file size) can be appended to.
@@ -372,6 +374,22 @@ class ChunkWriter:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+
+def _lock_exclusive(file) -> None:
+    """Best-effort advisory exclusive lock so two writers can't interleave into
+    one chunk and corrupt it. A no-op where flock is unavailable (e.g. Windows),
+    so single-writer discipline remains the caller's responsibility there."""
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - platform dependent
+        return
+    try:
+        fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise ColdCrateError(
+            "chunk is locked by another writer (concurrent write not allowed)"
+        ) from None
 
 
 def _encryption_name_to_id(name: str) -> int:

@@ -174,6 +174,10 @@ def parse_header(raw: bytes, file_size: int) -> ChunkHeader:
         raise _invalid("chunk magic mismatch (not a ColdCrate file)")
     if version != FORMAT_VERSION:
         raise _invalid(f"unsupported ColdCrate format version: {version}")
+    if compression not in (0, 1, 2):
+        raise _invalid(f"unknown compression id {compression}")
+    if encryption not in (0, 1):
+        raise _invalid(f"unknown encryption id {encryption}")
 
     entry_count, tail_offset, _reserved_mut = _MUTABLE.unpack(
         raw[HEADER_IMMUTABLE_SIZE:HEADER_SIZE]
