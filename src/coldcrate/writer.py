@@ -382,7 +382,7 @@ class ChunkWriter:
             flags |= _fmt.FLAG_COMPRESSED
         if do_enc:
             flags |= _fmt.FLAG_ENCRYPTED
-        return self._write_entry(rid, stored, flags)
+        return self._write_entry(self._stored_rid(rid), stored, flags)
 
     def append_tombstone(self, resource_id: _Bytes) -> AppendResult:
         """Append a logical-deletion marker for ``resource_id``.
@@ -405,7 +405,7 @@ class ChunkWriter:
         if self._closed:
             raise ColdCrateError("writer is closed")
         rid = self._check_rid(resource_id)
-        return self._write_entry(rid, b"", _fmt.FLAG_TOMBSTONE)
+        return self._write_entry(self._stored_rid(rid), b"", _fmt.FLAG_TOMBSTONE)
 
     def _check_rid(self, resource_id: _Bytes) -> bytes:
         rid = bytes(resource_id)
@@ -413,6 +413,14 @@ class ChunkWriter:
             raise ValueError(
                 f"resource_id length must be in {_fmt.MIN_RID_LEN}..{_fmt.MAX_RID_LEN}"
             )
+        return rid
+
+    def _stored_rid(self, rid: bytes) -> bytes:
+        """Encrypt the resource_id when the chunk is encrypted (separate keystream
+        from the payload), else store it as-is. Length-preserving."""
+        if self._enc_id != 0:
+            assert self._master_view is not None  # an encrypted chunk is keyed
+            return _crypto.encrypt_rid(self._master_view, self._tail, rid)
         return rid
 
     def _write_entry(self, rid: bytes, stored: bytes, flags: int) -> AppendResult:

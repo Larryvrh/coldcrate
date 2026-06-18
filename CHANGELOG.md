@@ -6,6 +6,18 @@ All notable changes to ColdCrate are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] — unreleased
+
+### Changed (breaking, on-disk format)
+- The on-disk format is now `FORMAT_VERSION = 2`. In an **encrypted** chunk the
+  `resource_id` is now **encrypted** as well (it was plaintext in v1), so a
+  sensitive id can't leak when encryption is on. It uses a separate key-
+  derivation domain from the payload, and the preamble (`rid_len`/`payload_len`)
+  stays plaintext, so chunks remain scannable and checksum-verifiable without
+  the key — only *identifying* a `resource_id` now needs the passphrase.
+- Readers still accept v1 chunks (their `resource_id`s are treated as plaintext);
+  writers always emit v2. Plain (unencrypted) chunks are unaffected.
+
 ## [0.1.0] — 2026-06-18
 
 Initial release. The on-disk format is `FORMAT_VERSION = 1` and may still change
@@ -28,5 +40,6 @@ before 1.0.0.
   compression/crypto backends are optional extras.
 - Benchmarks (`benchmarks/bench.py`, `gil_scaling_probe.py`) and a 78-test suite.
 
-[Unreleased]: https://github.com/Larryvrh/coldcrate/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/Larryvrh/coldcrate/releases/tag/v0.1.0
+[Unreleased]: https://github.com/larryvrh/coldcrate/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/larryvrh/coldcrate/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/larryvrh/coldcrate/releases/tag/v0.1.0

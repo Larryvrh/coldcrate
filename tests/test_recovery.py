@@ -117,6 +117,31 @@ def test_read_at_reports_bad_checksum(tmp_path):
         assert e.checksum_ok is False
 
 
+def test_accepts_v1_and_rejects_unknown_version(tmp_path):
+    import struct
+
+    path = tmp_path / "v.coldcrate"
+    with cc.ChunkWriter.create(path, schema()) as w:  # non-encrypted: rid plaintext in any version
+        off = w.append(b"k0", {"v": 0, "blob": b"a"}).offset
+    data = bytearray(path.read_bytes())
+    assert struct.unpack_from("<H", data, 8)[0] == fmt.FORMAT_VERSION  # version at offset 8
+
+    # an older v1 chunk is still readable (a non-encrypted chunk is identical across versions)
+    struct.pack_into("<H", data, 8, 1)
+    p1 = tmp_path / "v1.coldcrate"
+    p1.write_bytes(bytes(data))
+    with cc.ChunkReader.open(p1) as r:
+        assert r.header.version == 1
+        assert r.read_at(off).resource_id == b"k0"
+
+    # an unknown future version is rejected
+    struct.pack_into("<H", data, 8, 99)
+    p99 = tmp_path / "v99.coldcrate"
+    p99.write_bytes(bytes(data))
+    with pytest.raises(cc.InvalidChunkError):
+        cc.ChunkReader.open(p99)
+
+
 def test_not_a_coldcrate_file(tmp_path):
     path = tmp_path / "junk.bin"
     path.write_bytes(b"not a coldcrate file" + b"\x00" * 200)

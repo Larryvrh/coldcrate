@@ -17,6 +17,9 @@ Design (mirrors the approach validated in ``reference/bsx.py``):
 * AES-256-XTS is length-preserving, so the stored payload length equals the
   plaintext length and the preamble needs no extra field.  The final unit, if
   shorter than one AES block, falls back to AES-256-CTR (XTS needs >= 16 bytes).
+* The schema and the resource_id are encrypted the same way. The resource_id
+  uses a *separate* BLAKE2b domain (``_RID_PERSON``) so that, at the same
+  ``entry_offset``, the rid and the payload never share a keystream.
 
 This layer provides confidentiality only, not authentication — identical to a
 full-disk encryption threat model.  Integrity against random corruption comes
@@ -50,9 +53,13 @@ DEFAULT_P = 1
 # header values (kdf_log2n is a u8, so a flipped byte could be up to 255) so
 # `n = 1 << log2n` can't overflow C limits inside scrypt.
 MAX_KDF_LOG2N = 32
-_PERSON = b"coldcrt-ekey\x00\x00\x00\x00"  # BLAKE2b personalisation, exactly 16 bytes
+# BLAKE2b personalisation strings (exactly 16 bytes each). Payload/schema and
+# resource_id use *different* domains so that, at the same entry offset, the rid
+# and the payload never share a keystream.
+_PERSON = b"coldcrt-ekey\x00\x00\x00\x00"
+_RID_PERSON = b"coldcrt-rkey\x00\x00\x00\x00"
 
-assert len(_PERSON) == 16
+assert len(_PERSON) == 16 and len(_RID_PERSON) == 16
 
 _Bytes = Union[bytes, bytearray, memoryview]
 
@@ -143,10 +150,10 @@ def derive_master(
     return key
 
 
-def _unit_key(master: bytes, entry_offset: int, unit_index: int) -> bytes:
+def _unit_key(master: bytes, entry_offset: int, unit_index: int, person: bytes) -> bytes:
     data = entry_offset.to_bytes(8, "little") + unit_index.to_bytes(8, "little")
     return hashlib.blake2b(
-        data, key=master, person=_PERSON, digest_size=64
+        data, key=master, person=person, digest_size=64
     ).digest()
 
 
@@ -189,7 +196,9 @@ def _process_unit(key64: bytes, unit_index: int, data: bytes, encrypt: bool) -> 
     return op.update(data) + op.finalize()
 
 
-def _transform(master: bytes, entry_offset: int, data: _Bytes, encrypt: bool) -> bytes:
+def _transform(
+    master: bytes, entry_offset: int, data: _Bytes, encrypt: bool, person: bytes
+) -> bytes:
     data = bytes(data)
     n = len(data)
     if n == 0:
@@ -197,28 +206,38 @@ def _transform(master: bytes, entry_offset: int, data: _Bytes, encrypt: bool) ->
     # Fast path for the common single-unit payload (<= 16 MiB): no intermediate
     # buffer, one key derivation, one cipher.
     if n <= UNIT_SIZE:
-        return _process_unit(_unit_key(master, entry_offset, 0), 0, data, encrypt)
+        return _process_unit(_unit_key(master, entry_offset, 0, person), 0, data, encrypt)
     parts = []
     pos = 0
     i = 0
     while pos < n:
         unit = data[pos : pos + UNIT_SIZE]
         parts.append(
-            _process_unit(_unit_key(master, entry_offset, i), i, unit, encrypt)
+            _process_unit(_unit_key(master, entry_offset, i, person), i, unit, encrypt)
         )
         pos += len(unit)
         i += 1
     return b"".join(parts)
 
 
+def encrypt_rid(master: bytes, entry_offset: int, rid: _Bytes) -> bytes:
+    """Encrypt a resource_id under a domain separate from the payload."""
+    return _transform(master, entry_offset, rid, True, _RID_PERSON)
+
+
+def decrypt_rid(master: bytes, entry_offset: int, stored_rid: _Bytes) -> bytes:
+    """Inverse of :func:`encrypt_rid`."""
+    return _transform(master, entry_offset, stored_rid, False, _RID_PERSON)
+
+
 def encrypt_payload(master: bytes, entry_offset: int, plaintext: _Bytes) -> bytes:
     """Encrypt a payload; output length equals input length."""
-    return _transform(master, entry_offset, plaintext, encrypt=True)
+    return _transform(master, entry_offset, plaintext, True, _PERSON)
 
 
 def decrypt_payload(master: bytes, entry_offset: int, ciphertext: _Bytes) -> bytes:
     """Inverse of :func:`encrypt_payload`."""
-    return _transform(master, entry_offset, ciphertext, encrypt=False)
+    return _transform(master, entry_offset, ciphertext, False, _PERSON)
 
 
 __all__ = [
@@ -233,4 +252,6 @@ __all__ = [
     "derive_master",
     "encrypt_payload",
     "decrypt_payload",
+    "encrypt_rid",
+    "decrypt_rid",
 ]

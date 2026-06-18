@@ -127,7 +127,7 @@ with cc.ChunkReader.open("images.coldcrate") as r:
 
 - **Chunk** —— 一个文件。创建时定下 header + schema,之后只追加。
 - **Schema** —— 行定义,以 JSON 内嵌。一个 chunk 一个 schema,每条 entry 都遵循它。
-- **resource_id** —— 每条 entry 的不透明句柄(1–512 字节),**始终明文存储**(加密 chunk 也是),用于从 manifest 引用 entry。
+- **resource_id** —— 每条 entry 的不透明句柄(1–512 字节),用于从 manifest 引用 entry。明文 chunk 里是明文;加密 chunk 里**一起加密**(随 schema 和 payload),敏感 id 不泄漏。
 - **Manifest** —— **你的**外部索引:通常是从每次 `append()` 收集的 `(resource_id, chunk_path, offset, …)`。ColdCrate 不内置索引,因为没有 manifest 时 resource_id 无从查起,有 manifest 时 offset 已经在里面了。全量 `scan()` 可重建它。
 
 ## 什么存进 crate、什么由你提供
@@ -193,7 +193,7 @@ with cc.ChunkReader.open("secret.coldcrate", passphrase="correct horse") as r:
     entry = r.read_at(off)           # 透明解密
 ```
 
-chunk 加密时,其 **schema 也一起加密** —— 字段名和值一样敏感。无密钥 `open()` 仍能看 header、`resource_id`、做完整性校验、用 `scan_raw()`(存储态字节),但 `reader.schema is None`,解码字段需要密钥。**错误 passphrase 在 `open()` 即失败**(schema 解不出)。
+chunk 加密时,其 **schema 和 `resource_id` 也一起加密** —— 字段名和 id 都和值一样敏感,开了加密就不该泄漏它们。无密钥 `open()` 仍能看 header、尺寸、做完整性校验、用 `scan_raw()`(存储态字节),但 `reader.schema is None`,字段**和** `resource_id` 都需要密钥。**错误 passphrase 在 `open()` 即失败**(schema 解不出)。代价:重建 `resource_id`→offset 的 manifest 现在也需要密钥 —— 无密钥的完整性巡检(数条数、offset、checksum)仍可用。
 
 > **威胁模型。** AES-256-XTS 只保证机密性,不提供认证(等长加密 → 无处放 MAC)。XXH64 校验和检测**损坏**,不检测**篡改**(它无密钥)。若威胁模型含主动篡改,请自己在外层叠 HMAC 或签名。
 
@@ -269,7 +269,7 @@ python benchmarks/gil_scaling_probe.py              # 为什么加密不上多�
 - **加密随机访问:复用 reader。** `open()` 跑 scrypt(几十毫秒)。每次读都开会让 KDF 主导成本 —— 让 reader 开着 / 池化。
 - **压缩 `level` 不存储**;只影响 writer。解压一律可行。
 - **每 chunk 单 writer。** 有 `flock` 处并发 writer 被挡,无处(如 Windows)行为未定义 —— 那里自己守单 writer 纪律。
-- **格式未到 1.0。** 磁盘布局(`FORMAT_VERSION = 1`)在 1.0 前可能变;暂无跨版本兼容保证。
+- **格式未到 1.0。** 磁盘布局(`FORMAT_VERSION = 2`)在 1.0 前可能变;暂无跨版本兼容保证。(reader 仍接受 v1 chunk,其 `resource_id` 是明文。)
 
 ---
 
@@ -368,7 +368,7 @@ writer.close(*, sync: bool = False) -> None
 ChunkReader.open(path, *, passphrase=None, mmap=True) -> ChunkReader
 ```
 
-`passphrase` 仅用于解码加密 chunk 的字段;header、`resource_id`、`scan_raw` 无需它。`mmap=True` 内存映射便于随机访问。
+`passphrase` 用于解码加密 chunk 的字段**和** `resource_id`;header、尺寸、`scan_raw`(存储态字节)无需它。`mmap=True` 内存映射便于随机访问。
 
 ```python
 reader.read_at(offset: int) -> Entry
@@ -429,7 +429,7 @@ RepairResult(entry_count: int, tail_offset: int, truncated_bytes: int)
 | `CompressionError` | 缺后端或(解)压缩失败 |
 | `EncryptionError` | 缺 passphrase/后端,或 KDF 参数非法 |
 
-**常量** —— `coldcrate.__version__` · `MAGIC`(`b"COLDCRT\0"`)· `FORMAT_VERSION`(`1`)
+**常量** —— `coldcrate.__version__` · `MAGIC`(`b"COLDCRT\0"`)· `FORMAT_VERSION`(`2`)
 
 </details>
 

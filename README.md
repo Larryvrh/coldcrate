@@ -127,7 +127,7 @@ A **row is a `dict`** matching the schema: nested structs are nested dicts, arra
 
 - **Chunk** — one file. Created once with a fixed header + schema, then appended to.
 - **Schema** — the row definition, embedded as JSON. One schema per chunk; every entry conforms to it.
-- **resource_id** — an opaque per-entry handle (1–512 bytes), always stored in plaintext (even in encrypted chunks), used to reference entries from a manifest.
+- **resource_id** — an opaque per-entry handle (1–512 bytes) used to reference entries from a manifest. Plaintext in a plain chunk; **encrypted** (alongside the schema and payload) in an encrypted chunk, so a sensitive id doesn't leak.
 - **Manifest** — *your* external index: typically `(resource_id, chunk_path, offset, …)` rows you collect from each `append()`. ColdCrate has no built-in index because without a manifest a `resource_id` has no meaning to look up, and with one the offset already lives there. A full `scan()` rebuilds it.
 
 ## What's stored vs what you supply
@@ -193,7 +193,7 @@ with cc.ChunkReader.open("secret.coldcrate", passphrase="correct horse") as r:
     entry = r.read_at(off)           # decrypted transparently
 ```
 
-When a chunk is encrypted, its **schema is encrypted too** — field names are as sensitive as values. A keyless `open()` still exposes the header, `resource_id`s, integrity checks, and `scan_raw()` (stored bytes), but `reader.schema is None` and field decoding needs the key. A **wrong passphrase fails at `open()`** (the schema won't decrypt).
+When a chunk is encrypted, its **schema and `resource_id`s are encrypted too** — names and ids are as sensitive as values, so turning on encryption shouldn't leak them. A keyless `open()` still exposes the header, sizes, integrity checks, and `scan_raw()` (stored bytes), but `reader.schema is None` and both the fields *and* the `resource_id` need the key. A **wrong passphrase fails at `open()`** (the schema won't decrypt). The trade-off: rebuilding a `resource_id`→offset manifest now also needs the key — keyless integrity patrol (counts, offsets, checksums) still works without it.
 
 > **Threat model.** AES-256-XTS provides confidentiality, not authentication (length-preserving → nowhere for a MAC). The XXH64 checksum detects *corruption*, not *tampering* (it's unkeyed). If active modification is in scope, layer an HMAC or signature over the chunk yourself.
 
@@ -269,7 +269,7 @@ Things worth knowing before you depend on it:
 - **Encrypted random access: reuse the reader.** `open()` runs scrypt (tens of ms). Opening per read makes the KDF dominate — keep readers open / pool them.
 - **Compression `level` isn't stored**; it only affects the writer. Decompression works regardless.
 - **One writer per chunk.** Concurrent writers are blocked where `flock` exists, undefined where it doesn't (e.g. Windows) — keep single-writer discipline yourself there.
-- **Pre-1.0 format.** The on-disk layout (`FORMAT_VERSION = 1`) may change before 1.0; no cross-version compatibility guarantee yet.
+- **Pre-1.0 format.** The on-disk layout (`FORMAT_VERSION = 2`) may change before 1.0; no cross-version compatibility guarantee yet. (Readers still accept v1 chunks, whose `resource_id`s were plaintext.)
 
 ---
 
@@ -368,7 +368,7 @@ writer.close(*, sync: bool = False) -> None
 ChunkReader.open(path, *, passphrase=None, mmap=True) -> ChunkReader
 ```
 
-`passphrase` is needed only to decode fields of an encrypted chunk; the header, `resource_id`s, and `scan_raw` work without it. `mmap=True` memory-maps for random access.
+`passphrase` is needed to decode the fields *and* `resource_id`s of an encrypted chunk; the header, sizes, and `scan_raw` (stored bytes) work without it. `mmap=True` memory-maps for random access.
 
 ```python
 reader.read_at(offset: int) -> Entry
@@ -429,7 +429,7 @@ All exceptions derive from **`ColdCrateError`**:
 | `CompressionError` | a missing backend or a (de)compression failure |
 | `EncryptionError` | a missing passphrase/backend, or bad KDF parameters |
 
-**Constants** — `coldcrate.__version__` · `MAGIC` (`b"COLDCRT\0"`) · `FORMAT_VERSION` (`1`)
+**Constants** — `coldcrate.__version__` · `MAGIC` (`b"COLDCRT\0"`) · `FORMAT_VERSION` (`2`)
 
 </details>
 

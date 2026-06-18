@@ -5,7 +5,7 @@ Layout (little-endian throughout)::
     Chunk Header (128 bytes)
       -- immutable region (written once at create) --
       0   8  magic            b"COLDCRT\\0"
-      8   2  version          u16  (= 1)
+      8   2  version          u16  (= 2; readers also accept 1)
       10  2  flags            u16  (reserved, 0)
       12  16 chunk_id         UUID
       28  8  created_at       u64  (Unix microseconds)
@@ -45,7 +45,11 @@ from dataclasses import dataclass
 from .errors import InvalidChunkError
 
 MAGIC = b"COLDCRT\x00"
-FORMAT_VERSION = 1
+# v1: resource_id stored in plaintext even in encrypted chunks.
+# v2: resource_id is encrypted in encrypted chunks (writers emit v2; readers
+#     still accept v1 and treat its rids as plaintext).
+FORMAT_VERSION = 2
+MIN_READ_VERSION = 1
 HEADER_SIZE = 128
 HEADER_IMMUTABLE_SIZE = 64
 SCHEMA_OFFSET = HEADER_SIZE
@@ -109,6 +113,11 @@ class ChunkHeader:
     def data_start(self) -> int:
         """First byte of the entry region."""
         return SCHEMA_OFFSET + align8(self.schema_size)
+
+    @property
+    def rids_encrypted(self) -> bool:
+        """Whether resource_ids are stored encrypted (v2 + encrypted chunk)."""
+        return self.version >= 2 and self.encryption != 0
 
 
 def pack_immutable(
@@ -174,7 +183,7 @@ def parse_header(raw: bytes, file_size: int) -> ChunkHeader:
 
     if magic != MAGIC:
         raise _invalid("chunk magic mismatch (not a ColdCrate file)")
-    if version != FORMAT_VERSION:
+    if not (MIN_READ_VERSION <= version <= FORMAT_VERSION):
         raise _invalid(f"unsupported ColdCrate format version: {version}")
     if compression not in (0, 1, 2):
         raise _invalid(f"unknown compression id {compression}")

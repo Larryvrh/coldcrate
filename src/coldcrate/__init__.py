@@ -46,7 +46,7 @@ from .reader import ChunkReader, Entry, RawEntry
 from .schema import Field, FixedArray, Schema, Struct, VarArray
 from .writer import AppendResult, ChunkWriter, RepairResult, repair
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",

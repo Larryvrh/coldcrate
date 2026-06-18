@@ -103,6 +103,7 @@ class ChunkReader:
         self._schema = schema
         self._comp_id = header.compression
         self._enc_id = header.encryption
+        self._rids_encrypted = header.rids_encrypted
         self._master = master
         self._master_view = bytes(master) if master is not None else None
         self._mm = mm
@@ -177,6 +178,17 @@ class ChunkReader:
     # ------------------------------------------------------------------ #
     # decode pipeline (stored payload -> row dict)
     # ------------------------------------------------------------------ #
+    def _rid_plain(self, offset: int, stored_rid: bytes) -> bytes:
+        """Decrypt the resource_id when the chunk stores it encrypted (v2 +
+        encrypted), else return it unchanged."""
+        if not self._rids_encrypted:
+            return stored_rid
+        if self._master_view is None:
+            raise EncryptionError(
+                "resource_ids are encrypted; reopen with the passphrase"
+            )
+        return _crypto.decrypt_rid(self._master_view, offset, stored_rid)
+
     def _decode(self, offset: int, flags: int, stored: bytes) -> Dict[str, Any]:
         if self._schema is None:
             raise EncryptionError(
@@ -228,13 +240,14 @@ class ChunkReader:
         if entry_end > self._file_size:
             raise InvalidEntryError("entry is truncated")
 
-        rid = bytes(self._slice(offset + _fmt.PREAMBLE_SIZE, rid_len))
+        stored_rid = bytes(self._slice(offset + _fmt.PREAMBLE_SIZE, rid_len))
         stored = self._slice(offset + _fmt.PREAMBLE_SIZE + rid_len, plen)
-        checksum_ok = xxh64_pair(rid, stored) == checksum
+        checksum_ok = xxh64_pair(stored_rid, stored) == checksum
+        resource_id = self._rid_plain(offset, stored_rid)
         fields = None if (flags & _fmt.FLAG_TOMBSTONE) else self._decode(offset, flags, stored)
         return Entry(
             offset=offset,
-            resource_id=rid,
+            resource_id=resource_id,
             fields=fields,
             checksum_ok=checksum_ok,
             flags=flags,
@@ -266,7 +279,7 @@ class ChunkReader:
             fields = None if (flags & _fmt.FLAG_TOMBSTONE) else self._decode(offset, flags, stored)
             yield Entry(
                 offset=offset,
-                resource_id=bytes(rid),
+                resource_id=self._rid_plain(offset, bytes(rid)),
                 fields=fields,
                 checksum_ok=ok,
                 flags=flags,
