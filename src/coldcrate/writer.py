@@ -57,11 +57,13 @@ class ChunkWriter:
         master: Optional[bytearray],
         tail: int,
         count: int,
+        compression_level: Optional[int] = None,
     ) -> None:
         self._file = file
         self._header = header
         self._schema = schema
         self._comp_id = header.compression
+        self._comp_level = compression_level
         self._enc_id = header.encryption
         self._master = master
         self._master_view = bytes(master) if master is not None else None
@@ -79,6 +81,7 @@ class ChunkWriter:
         schema: Schema,
         *,
         compression: str = "none",
+        compression_level: Optional[int] = None,
         encryption: str = "none",
         passphrase: Union[str, bytes, None] = None,
         kdf: Optional[Tuple[int, int, int]] = None,
@@ -86,6 +89,10 @@ class ChunkWriter:
         created_at: Optional[int] = None,
     ) -> "ChunkWriter":
         """Create a new chunk.
+
+        ``compression_level`` tunes the algorithm's effort (zstd ~1..22, lz4 HC
+        level); ``None`` is the backend default. It is a writer-side choice and
+        is not stored — readers never need it.
 
         ``kdf`` overrides the scrypt cost as ``(log2n, r, p)`` (default
         ``(15, 8, 1)``).  The params are stored in the header, so the file stays
@@ -98,6 +105,9 @@ class ChunkWriter:
 
         comp_id = _comp.name_to_id(compression)
         enc_id = _encryption_name_to_id(encryption)
+
+        if compression_level is not None and comp_id == _comp.NONE:
+            raise CompressionError("compression_level is only meaningful when compression is enabled")
 
         # Fail fast if a requested backend is missing, before creating the file.
         if comp_id != _comp.NONE:
@@ -183,7 +193,10 @@ class ChunkWriter:
                 _crypto.munlock(master)
             raise
 
-        return cls(file, header, schema, master, tail=data_start, count=0)
+        return cls(
+            file, header, schema, master, tail=data_start, count=0,
+            compression_level=compression_level,
+        )
 
     @classmethod
     def open_append(
@@ -191,6 +204,7 @@ class ChunkWriter:
         path: Union[str, os.PathLike],
         *,
         passphrase: Union[str, bytes, None] = None,
+        compression_level: Optional[int] = None,
     ) -> "ChunkWriter":
         from .reader import _open_header_schema  # local import avoids a cycle
 
@@ -216,6 +230,7 @@ class ChunkWriter:
                 master,
                 tail=file_size,
                 count=header.entry_count or 0,
+                compression_level=compression_level,
             )
         except Exception:
             file.close()
@@ -272,7 +287,7 @@ class ChunkWriter:
             )
 
         raw = self._schema.encode_row(row)
-        blob = _comp.compress(self._comp_id, raw) if do_comp else raw
+        blob = _comp.compress(self._comp_id, raw, level=self._comp_level) if do_comp else raw
 
         offset = self._tail
         if do_enc:

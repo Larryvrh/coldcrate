@@ -83,20 +83,30 @@ def ensure_available(algo_id: int) -> None:
 
 
 def compress(algo_id: int, raw: _Bytes, *, level: int | None = None) -> bytes:
-    """Compress ``raw`` into the stored ``[u64 original_len][data]`` blob."""
+    """Compress ``raw`` into the stored ``[u64 original_len][data]`` blob.
+
+    ``level`` is the algorithm's compression level (zstd ~1..22, lz4 HC level);
+    ``None`` uses the backend default. It is a writer-side choice only and is not
+    recorded — decompression never needs it.
+    """
     raw = bytes(raw)
-    if algo_id == LZ4:
-        block = _lz4()
-        kwargs = {"store_size": False}
-        if level is not None:
-            kwargs["compression"] = level
-        data = block.compress(raw, **kwargs)
-    elif algo_id == ZSTD:
-        zstandard = _zstd()
-        cctx = zstandard.ZstdCompressor(level=3 if level is None else level)
-        data = cctx.compress(raw)
-    else:
-        raise CompressionError(f"cannot compress with algorithm id {algo_id}")
+    try:
+        if algo_id == LZ4:
+            block = _lz4()
+            kwargs = {"store_size": False}
+            if level is not None:
+                kwargs["compression"] = level
+            data = block.compress(raw, **kwargs)
+        elif algo_id == ZSTD:
+            zstandard = _zstd()
+            cctx = zstandard.ZstdCompressor(level=3 if level is None else level)
+            data = cctx.compress(raw)
+        else:
+            raise CompressionError(f"cannot compress with algorithm id {algo_id}")
+    except CompressionError:
+        raise
+    except Exception as exc:
+        raise CompressionError(f"compression failed (level={level}): {exc}") from None
     return _U64.pack(len(raw)) + data
 
 

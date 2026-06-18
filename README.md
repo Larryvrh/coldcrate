@@ -29,6 +29,14 @@ pip install coldcrate[all]       # everything
 Compression and encryption backends are optional and imported lazily; using one
 that isn't installed raises a clear error.
 
+Compression effort is tunable via `compression_level` on `create()` (zstd
+~1..22, lz4 HC level; `None` = backend default). It is a writer-side speed/ratio
+choice and is not stored — readers never need it:
+
+```python
+cc.ChunkWriter.create("data.coldcrate", schema, compression="zstd", compression_level=19)
+```
+
 ## Quick start
 
 ```python

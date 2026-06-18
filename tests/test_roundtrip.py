@@ -84,6 +84,35 @@ def test_per_entry_compress_optout(tmp_path):
         assert not raws[b"raw"].compressed
 
 
+def test_compression_level_changes_size_and_roundtrips(tmp_path):
+    import random as _r
+    rng = _r.Random(0)
+    # word-salad has exploitable long-range repetition, so higher zstd effort
+    # finds more matches and produces a clearly smaller result
+    words = [b"the", b"quick", b"brown", b"fox", b"jumps", b"over", b"lazy",
+             b"dog", b"data", b"cold", b"crate", b"storage", b"entry", b"chunk"]
+    payload = b" ".join(rng.choice(words) for _ in range(120000))
+    schema = cc.Schema(fields=[cc.Field("data", "bytes")])
+    sizes = {}
+    for lvl in (1, 19):
+        path = tmp_path / f"z{lvl}.coldcrate"
+        with cc.ChunkWriter.create(path, schema, compression="zstd", compression_level=lvl) as w:
+            off = w.append(b"k", {"data": payload}).offset
+        sizes[lvl] = path.stat().st_size
+        with cc.ChunkReader.open(path) as r:
+            assert r.read_at(off).fields["data"] == payload  # lossless regardless of level
+    assert sizes[19] < sizes[1]  # higher effort compresses more
+
+
+def test_compression_level_requires_compression(tmp_path):
+    with pytest.raises(cc.CompressionError):
+        cc.ChunkWriter.create(
+            tmp_path / "x.coldcrate",
+            cc.Schema(fields=[cc.Field("v", "u32")]),
+            compression_level=5,  # no compression algorithm set
+        )
+
+
 def test_compress_without_algorithm_raises(tmp_path):
     path = tmp_path / "n.coldcrate"
     with cc.ChunkWriter.create(path, simple_schema(), compression="none") as w:
