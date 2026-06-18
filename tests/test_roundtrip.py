@@ -192,9 +192,21 @@ def test_complex_nested_roundtrip_full_pipeline(tmp_path):
             assert [e.fields for e in r.scan()] == [row for _, row in rows]
 
 
-def test_tombstone_flag(tmp_path):
+def test_tombstone_marker(tmp_path):
     path = tmp_path / "t.coldcrate"
     with cc.ChunkWriter.create(path, simple_schema()) as w:
-        off = w.append(b"dead", {"category": "x", "width": 1, "blob": b"y"}, tombstone=True).offset
+        live = w.append(b"alive", {"category": "x", "width": 1, "blob": b"y"}).offset
+        dead = w.append_tombstone(b"alive").offset  # later marker deletes the rid
     with cc.ChunkReader.open(path) as r:
-        assert r.read_at(off).tombstone
+        t = r.read_at(dead)
+        assert t.tombstone
+        assert t.resource_id == b"alive"
+        assert t.fields is None  # no row — exempt from the schema
+        assert t.checksum_ok is True
+        assert not r.read_at(live).tombstone
+
+        # scan yields both; deletion is caller logic (latest per rid wins)
+        entries = list(r.scan())
+        assert [e.tombstone for e in entries] == [False, True]
+        latest = {e.resource_id: e for e in entries}  # last write wins
+        assert latest[b"alive"].tombstone  # rid resolves to deleted

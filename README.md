@@ -140,6 +140,27 @@ block at 8 MiB on read, so a pathological or hostile schema (e.g. from an
 untrusted chunk) raises a clean `SchemaError`/`InvalidChunkError` instead of
 exhausting the stack.
 
+## Deletion (tombstones)
+
+The format is append-only, so deletion is logical. `append_tombstone(rid)` writes
+a marker (the tombstone flag, an empty payload) for a `resource_id`; a reader
+returns it as an `Entry` with `tombstone is True` and `fields is None`. Resolving
+deletions is caller logic, like `resource_id` uniqueness — the usual rule is "the
+latest entry per `resource_id` wins, and a tombstone means it is deleted":
+
+```python
+w.append(b"img-001", {...})
+w.append_tombstone(b"img-001")   # later marker logically deletes img-001
+
+# rebuild live state from a scan
+live = {}
+for e in r.scan():
+    if e.tombstone:
+        live.pop(e.resource_id, None)
+    else:
+        live[e.resource_id] = e.offset
+```
+
 ## Durability and recovery
 
 `append()` writes the entry and nothing else. The header's `entry_count` /

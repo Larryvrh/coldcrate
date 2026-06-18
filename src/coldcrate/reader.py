@@ -18,11 +18,12 @@ from .schema import Schema
 
 @dataclass(frozen=True)
 class Entry:
-    """A decoded entry.  ``checksum_ok`` is ``None`` when verification was skipped."""
+    """A decoded entry.  ``checksum_ok`` is ``None`` when verification was
+    skipped; ``fields`` is ``None`` for a tombstone (deletion marker)."""
 
     offset: int
     resource_id: bytes
-    fields: Dict[str, Any]
+    fields: Optional[Dict[str, Any]]
     checksum_ok: Optional[bool]
     flags: int
 
@@ -178,7 +179,7 @@ class ChunkReader:
         rid = bytes(self._slice(offset + _fmt.PREAMBLE_SIZE, rid_len))
         stored = self._slice(offset + _fmt.PREAMBLE_SIZE + rid_len, plen)
         checksum_ok = xxh64_pair(rid, stored) == checksum
-        fields = self._decode(offset, flags, stored)
+        fields = None if (flags & _fmt.FLAG_TOMBSTONE) else self._decode(offset, flags, stored)
         return Entry(
             offset=offset,
             resource_id=rid,
@@ -203,7 +204,7 @@ class ChunkReader:
         recovery.
         """
         for offset, flags, rid, stored, ok in self._walk(verify):
-            fields = self._decode(offset, flags, stored)
+            fields = None if (flags & _fmt.FLAG_TOMBSTONE) else self._decode(offset, flags, stored)
             yield Entry(
                 offset=offset,
                 resource_id=bytes(rid),

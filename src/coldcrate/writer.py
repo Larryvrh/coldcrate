@@ -266,17 +266,12 @@ class ChunkWriter:
         resource_id: _Bytes,
         row: Dict[str, Any],
         *,
-        tombstone: bool = False,
         compress: Optional[bool] = None,
         encrypt: Optional[bool] = None,
     ) -> AppendResult:
         if self._closed:
             raise ColdCrateError("writer is closed")
-        rid = bytes(resource_id)
-        if not _fmt.valid_rid_len(len(rid)):
-            raise ValueError(
-                f"resource_id length must be in {_fmt.MIN_RID_LEN}..{_fmt.MAX_RID_LEN}"
-            )
+        rid = self._check_rid(resource_id)
 
         do_comp = (self._comp_id != _comp.NONE) if compress is None else compress
         if do_comp and self._comp_id == _comp.NONE:
@@ -291,29 +286,51 @@ class ChunkWriter:
 
         raw = self._schema.encode_row(row)
         blob = _comp.compress(self._comp_id, raw, level=self._comp_level) if do_comp else raw
-
-        offset = self._tail
         if do_enc:
-            stored = _crypto.encrypt_payload(self._master_view, offset, blob)
+            stored = _crypto.encrypt_payload(self._master_view, self._tail, blob)
         else:
             stored = bytes(blob)
 
-        checksum = xxh64_pair(rid, stored)
         flags = 0
-        if tombstone:
-            flags |= _fmt.FLAG_TOMBSTONE
         if do_comp:
             flags |= _fmt.FLAG_COMPRESSED
         if do_enc:
             flags |= _fmt.FLAG_ENCRYPTED
+        return self._write_entry(rid, stored, flags)
 
+    def append_tombstone(self, resource_id: _Bytes) -> AppendResult:
+        """Append a deletion marker for ``resource_id``: an entry with the
+        tombstone flag and an empty payload.
+
+        Interpretation is the caller's, the same way resource_id uniqueness is —
+        the usual convention is "the latest entry for a resource_id wins, and a
+        tombstone means it is logically deleted". The marker carries no row, so
+        it is exempt from the schema; readers return ``fields=None`` for it.
+        """
+        if self._closed:
+            raise ColdCrateError("writer is closed")
+        rid = self._check_rid(resource_id)
+        return self._write_entry(rid, b"", _fmt.FLAG_TOMBSTONE)
+
+    def _check_rid(self, resource_id: _Bytes) -> bytes:
+        rid = bytes(resource_id)
+        if not _fmt.valid_rid_len(len(rid)):
+            raise ValueError(
+                f"resource_id length must be in {_fmt.MIN_RID_LEN}..{_fmt.MAX_RID_LEN}"
+            )
+        return rid
+
+    def _write_entry(self, rid: bytes, stored: bytes, flags: int) -> AppendResult:
+        offset = self._tail
+        checksum = xxh64_pair(rid, stored)
         preamble = _fmt.pack_preamble(len(rid), flags, len(stored), checksum)
         entry_end = offset + _fmt.PREAMBLE_SIZE + len(rid) + len(stored)
         pad = _fmt.align8(entry_end) - entry_end
 
         self._file.write(preamble)
         self._file.write(rid)
-        self._file.write(stored)
+        if stored:
+            self._file.write(stored)
         if pad:
             self._file.write(b"\x00" * pad)
 
