@@ -275,106 +275,163 @@ Things worth knowing before you depend on it:
 
 ## API reference
 
-Everything is re-exported from the top-level `coldcrate` package (`import coldcrate as cc`). The package ships `py.typed` (PEP 561) and is fully annotated, so mypy / pyright resolve every signature below.
+```python
+import coldcrate as cc          # everything below is re-exported here
+```
 
-### Schema definition
+The package ships `py.typed` (PEP 561) and is fully annotated, so type checkers resolve every signature.
 
-#### `Schema(fields: list[Field], description: str | None = None, version: int = 1)`
-The row definition embedded in a chunk. Validated on construction (`SchemaError` on a bad shape; nesting capped at 64).
-
-| | |
+| group | symbols |
 | --- | --- |
-| `fields: list[Field]` | ordered field definitions (serialisation order) |
-| `description: str \| None` | optional human description |
-| `version: int` | schema-format version (default `1`) |
+| **Schema & types** | `Schema` · `Field` · `Struct` · `FixedArray` · `VarArray` |
+| **Writing** | `ChunkWriter` · `AppendResult` |
+| **Reading** | `ChunkReader` · `Entry` · `RawEntry` |
+| **Header & recovery** | `ChunkHeader` · `repair()` · `RepairResult` |
+| **Errors** | `ColdCrateError` + 5 subclasses |
 
-Methods: `encode_row(row: dict) -> bytes`, `decode_row(buf: bytes | bytearray | memoryview) -> dict`, `to_dict() -> dict`, `to_json_bytes() -> bytes`, and classmethods `from_dict(d: dict) -> Schema`, `from_json_bytes(raw: bytes) -> Schema`.
+<details>
+<summary><b>Schema, Field &amp; types</b> — define the shape of a row</summary>
 
-#### `Field(name: str, type: TypeExpr, nullable: bool = False, description: str | None = None)`
-One field. `type` is a type string or a composite (`Struct` / `FixedArray` / `VarArray`). `nullable=True` allows `None` (or omitting the key).
+```python
+Schema(fields: list[Field], description: str | None = None, version: int = 1)
+```
 
-#### Type strings
-`"u8" "u16" "u32" "u64" "i8" "i16" "i32" "i64" "f32" "f64" "bool" "bytes" "utf8" "uuid" "timestamp"`
+The row definition embedded in a chunk; validated on construction (`SchemaError` on a bad shape, nesting capped at 64 levels).
 
-#### `Struct(fields: list[Field])` · `FixedArray(elem: TypeExpr, count: int)` · `VarArray(elem: TypeExpr)`
-Composite types. `Struct.fields` is a `list[Field]`; `elem` is any nested type; `count` is the fixed length (≥ 1).
+```python
+schema.encode_row(row: dict) -> bytes
+schema.decode_row(buf: bytes | bytearray | memoryview) -> dict
+schema.to_dict() -> dict
+schema.to_json_bytes() -> bytes
+Schema.from_dict(d: dict) -> Schema            # classmethod
+Schema.from_json_bytes(raw: bytes) -> Schema   # classmethod
+```
 
-### Writing
+```python
+Field(name: str, type: TypeExpr, nullable: bool = False, description: str | None = None)
+Struct(fields: list[Field])
+FixedArray(elem: TypeExpr, count: int)         # count >= 1
+VarArray(elem: TypeExpr)
+```
 
-#### `ChunkWriter.create(path: str | os.PathLike, schema: Schema, *, compression: str = "none", compression_level: int | None = None, encryption: str = "none", passphrase: str | bytes | None = None, kdf: tuple[int, int, int] | None = None, chunk_id: uuid.UUID | None = None, created_at: int | None = None) -> ChunkWriter`
-Create a new chunk (exclusive create — `FileExistsError` if it exists) and write its header + schema.
+`type` is a **type string** or a composite. `nullable=True` allows `None` (or omitting the key).
 
-| param | meaning |
-| --- | --- |
-| `compression` | `"none"` / `"lz4"` / `"zstd"` |
-| `compression_level` | backend level (zstd ~1–22, lz4 HC); `None` = default. Writer-side, not stored |
-| `encryption` | `"none"` / `"aes-256-xts"` (requires `passphrase`) |
-| `passphrase` | `str` / `bytes`; the only encryption secret |
-| `kdf` | `(log2n, r, p)` scrypt cost; default `(15, 8, 1)`. `log2n ≤ 32` |
-| `chunk_id` / `created_at` | override the generated UUID / Unix-µs timestamp |
+**Type strings** — `u8 u16 u32 u64` · `i8 i16 i32 i64` · `f32 f64` · `bool` · `bytes` · `utf8` · `uuid` · `timestamp`
 
-#### `ChunkWriter.open(path: str | os.PathLike, *, passphrase: str | bytes | None = None, compression_level: int | None = None) -> ChunkWriter`
-Open an existing chunk to append more entries. Requires the `passphrase` if encrypted; raises `InvalidChunkError` on a dirty chunk (call `repair()` first), `ColdCrateError` if another writer holds the lock.
+</details>
 
-#### `writer.append(resource_id: bytes, row: dict, *, compress: bool | None = None, encrypt: bool | None = None) -> AppendResult`
-Serialize `row` (a dict matching the schema), optionally compress + encrypt, and append it. `resource_id` is 1–512 bytes. `compress` / `encrypt` default to the chunk's settings; pass `False` to skip for this entry. Returns where it landed.
+<details>
+<summary><b>ChunkWriter</b> — create a chunk and append entries</summary>
 
-#### `writer.append_tombstone(resource_id: bytes) -> AppendResult`
-Append a deletion marker (tombstone flag, empty payload) for `resource_id`.
+```python
+ChunkWriter.create(
+    path: str | os.PathLike,
+    schema: Schema,
+    *,
+    compression: str = "none",              # "none" | "lz4" | "zstd"
+    compression_level: int | None = None,   # backend level; writer-side, not stored
+    encryption: str = "none",               # "none" | "aes-256-xts"  (needs passphrase)
+    passphrase: str | bytes | None = None,  # the only encryption secret
+    kdf: tuple[int, int, int] | None = None, # (log2n, r, p), default (15, 8, 1)
+    chunk_id: uuid.UUID | None = None,
+    created_at: int | None = None,          # Unix microseconds
+) -> ChunkWriter
+```
 
-#### `writer.append_many(items: Iterable[tuple[bytes, dict]]) -> list[AppendResult]`
-Convenience over `append` for an iterable of `(resource_id, row)` pairs. No implicit flush.
+Create a new chunk — exclusive create, so an existing path raises `FileExistsError` — and write its header and schema.
 
-#### `writer.flush(*, sync: bool = False) -> None` · `writer.close(*, sync: bool = False) -> None`
-Commit the mutable header counters (and `fsync` if `sync=True`). `close` flushes then closes (also a context-manager exit). Properties: `header`, `schema`, `entry_count`, `tail_offset`.
+```python
+ChunkWriter.open(path, *, passphrase=None, compression_level=None) -> ChunkWriter
+```
 
-#### `AppendResult`
-`offset: int` (absolute offset of the entry) · `checksum: int` (XXH64 of `resource_id ‖ stored payload`). Feed these into your manifest.
+Open an existing chunk to append. Needs `passphrase` if encrypted; raises `InvalidChunkError` on a dirty chunk (run `repair()` first) or `ColdCrateError` if another writer holds the lock.
 
-### Reading
+```python
+writer.append(resource_id: bytes, row: dict, *,
+              compress: bool | None = None, encrypt: bool | None = None) -> AppendResult
+writer.append_tombstone(resource_id: bytes) -> AppendResult
+writer.append_many(items: Iterable[tuple[bytes, dict]]) -> list[AppendResult]
+writer.flush(*, sync: bool = False) -> None
+writer.close(*, sync: bool = False) -> None
+```
 
-#### `ChunkReader.open(path: str | os.PathLike, *, passphrase: str | bytes | None = None, mmap: bool = True) -> ChunkReader`
-Open a chunk for reading. `passphrase` is needed only to decode fields of an encrypted chunk (header / `resource_id` / `scan_raw` work without it). `mmap=True` memory-maps for random access.
+`append` serialises `row` (validated against the schema), optionally compresses + encrypts, and appends it; `compress`/`encrypt` default to the chunk's settings, pass `False` to skip. Header counters commit on `flush`/`close` (`sync=True` adds `fsync`).
 
-#### `reader.read_at(offset: int) -> Entry`
-Read a single entry by absolute offset (from a manifest). Verifies the checksum (reported via `Entry.checksum_ok`, never raised). Raises `InvalidEntryError` if the offset isn't a valid entry, `EncryptionError` if encrypted and opened without a key.
+**Properties** — `header` · `schema` · `entry_count` · `tail_offset`
 
-#### `reader.scan(*, verify: bool = True) -> Iterator[Entry]`
-Yield decoded entries from start to end. `verify=True` (default) checksums each entry and **resyncs past corruption** (cold-storage recovery); `verify=False` is faster, trusts the framing, and stops at the first anomaly (`checksum_ok` is `None`).
+</details>
 
-#### `reader.scan_raw(*, verify: bool = True) -> Iterator[RawEntry]`
-Like `scan` but yields **stored** (still compressed/encrypted) payloads — needs no passphrase. Use for integrity patrol or copying.
+<details>
+<summary><b>ChunkReader</b> — read by offset or scan</summary>
 
-Properties: `header -> ChunkHeader`, `schema -> Schema | None` (`None` for an encrypted chunk opened without the passphrase).
+```python
+ChunkReader.open(path, *, passphrase=None, mmap=True) -> ChunkReader
+```
 
-#### `Entry`
-`offset: int` · `resource_id: bytes` · `fields: dict | None` (`None` for a tombstone) · `checksum_ok: bool | None` (`None` if unverified) · `flags: int`. Properties: `tombstone`, `compressed`, `encrypted`.
+`passphrase` is needed only to decode fields of an encrypted chunk; the header, `resource_id`s, and `scan_raw` work without it. `mmap=True` memory-maps for random access.
 
-#### `RawEntry`
-`offset` · `resource_id` · `payload: bytes` (stored form) · `checksum_ok` · `flags`, with the same flag properties.
+```python
+reader.read_at(offset: int) -> Entry
+reader.scan(*, verify: bool = True) -> Iterator[Entry]
+reader.scan_raw(*, verify: bool = True) -> Iterator[RawEntry]
+reader.close() -> None
+```
 
-### Maintenance
+- **`read_at`** — one entry by absolute offset (from a manifest); integrity is reported via `Entry.checksum_ok`, not raised.
+- **`scan`** — every decoded entry in order. `verify=True` resyncs past corruption (recovery); `verify=False` is faster, trusts the framing, and stops at the first anomaly.
+- **`scan_raw`** — like `scan`, but yields the **stored** (still compressed/encrypted) payload; needs no passphrase.
 
-#### `coldcrate.repair(path: str | os.PathLike) -> RepairResult`
-Recover a chunk left dirty by a crash: scan the longest valid contiguous run (checksum-validated, keyless), truncate trailing partial bytes, and rewrite the header counters. Returns `RepairResult(entry_count, tail_offset, truncated_bytes)`.
+**Properties** — `header -> ChunkHeader` · `schema -> Schema | None` (`None` for an encrypted chunk opened without the passphrase)
 
-#### `ChunkHeader`
-Frozen dataclass returned by `reader.header` / `writer.header`: `version, flags, chunk_id, created_at, schema_size, compression, encryption, kdf_salt, kdf_log2n, kdf_r, kdf_p`, plus `entry_count` and `tail_offset` (both `int` or `None` — non-`None` ⇒ exact) and a `data_start` property.
+</details>
 
-### Errors
+<details>
+<summary><b>Results &amp; header</b> — <code>AppendResult</code>, <code>Entry</code>, <code>RawEntry</code>, <code>ChunkHeader</code></summary>
 
-All derive from **`ColdCrateError`**:
+```python
+AppendResult(offset: int, checksum: int)
+# record these in your manifest
+
+Entry(offset: int, resource_id: bytes, fields: dict | None,
+      checksum_ok: bool | None, flags: int)
+# .tombstone  .compressed  .encrypted  — fields is None for a tombstone,
+# checksum_ok is None when unverified
+
+RawEntry(offset: int, resource_id: bytes, payload: bytes,
+         checksum_ok: bool | None, flags: int)
+# payload is the stored (compressed/encrypted) bytes; same flag properties
+
+ChunkHeader(version, flags, chunk_id, created_at, schema_size,
+            compression, encryption, kdf_salt, kdf_log2n, kdf_r, kdf_p,
+            entry_count, tail_offset)
+# .data_start ; entry_count / tail_offset are int or None (non-None => exact)
+```
+
+</details>
+
+<details>
+<summary><b><code>repair()</code> &amp; errors</b></summary>
+
+```python
+coldcrate.repair(path: str | os.PathLike) -> RepairResult
+RepairResult(entry_count: int, tail_offset: int, truncated_bytes: int)
+```
+
+Recover a crash-dirtied chunk: keep the longest checksum-valid prefix, truncate trailing junk, and rewrite the counters.
+
+All exceptions derive from **`ColdCrateError`**:
 
 | exception | raised when |
 | --- | --- |
-| `InvalidChunkError` | not a valid chunk (bad magic/version/header, oversized schema, dirty on append) |
-| `InvalidEntryError` | a malformed / truncated entry, or a row that doesn't fit the schema |
+| `InvalidChunkError` | bad magic/version/header, oversized schema, or dirty on append |
+| `InvalidEntryError` | a malformed/truncated entry, or a row that doesn't fit the schema |
 | `SchemaError` | invalid schema, or a row value that doesn't match it |
-| `CompressionError` | missing backend, or a (de)compression failure |
-| `EncryptionError` | missing passphrase/backend, or bad KDF parameters |
+| `CompressionError` | a missing backend or a (de)compression failure |
+| `EncryptionError` | a missing passphrase/backend, or bad KDF parameters |
 
-### Constants
-`coldcrate.__version__` · `MAGIC` (`b"COLDCRT\0"`) · `FORMAT_VERSION` (`1`).
+**Constants** — `coldcrate.__version__` · `MAGIC` (`b"COLDCRT\0"`) · `FORMAT_VERSION` (`1`)
+
+</details>
 
 ---
 

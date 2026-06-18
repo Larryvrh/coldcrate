@@ -275,106 +275,163 @@ python benchmarks/gil_scaling_probe.py              # 为什么加密不上多�
 
 ## API 参考
 
-一切都从顶层 `coldcrate` 包重导出(`import coldcrate as cc`)。本包附带 `py.typed`(PEP 561)且完全注解,mypy / pyright 能解析下面每个签名。
+```python
+import coldcrate as cc          # 下面一切都从这里重导出
+```
 
-### Schema 定义
+本包附带 `py.typed`(PEP 561)且完全注解,type checker 能解析每个签名。
 
-#### `Schema(fields: list[Field], description: str | None = None, version: int = 1)`
-内嵌在 chunk 里的行定义。构造时校验(形状非法抛 `SchemaError`;嵌套上限 64)。
-
-| | |
+| 分组 | 符号 |
 | --- | --- |
-| `fields: list[Field]` | 有序字段定义(即序列化顺序) |
-| `description: str \| None` | 可选人类描述 |
-| `version: int` | schema 格式版本(默认 `1`) |
+| **Schema 与类型** | `Schema` · `Field` · `Struct` · `FixedArray` · `VarArray` |
+| **写** | `ChunkWriter` · `AppendResult` |
+| **读** | `ChunkReader` · `Entry` · `RawEntry` |
+| **header 与恢复** | `ChunkHeader` · `repair()` · `RepairResult` |
+| **错误** | `ColdCrateError` + 5 个子类 |
 
-方法:`encode_row(row: dict) -> bytes`、`decode_row(buf: bytes | bytearray | memoryview) -> dict`、`to_dict() -> dict`、`to_json_bytes() -> bytes`,以及类方法 `from_dict(d: dict) -> Schema`、`from_json_bytes(raw: bytes) -> Schema`。
+<details>
+<summary><b>Schema、Field 与类型</b> —— 定义一行的形状</summary>
 
-#### `Field(name: str, type: TypeExpr, nullable: bool = False, description: str | None = None)`
-一个字段。`type` 是类型字符串或复合类型(`Struct` / `FixedArray` / `VarArray`)。`nullable=True` 允许 `None`(或省略该 key)。
+```python
+Schema(fields: list[Field], description: str | None = None, version: int = 1)
+```
 
-#### 类型字符串
-`"u8" "u16" "u32" "u64" "i8" "i16" "i32" "i64" "f32" "f64" "bool" "bytes" "utf8" "uuid" "timestamp"`
+内嵌在 chunk 里的行定义;构造时校验(形状非法抛 `SchemaError`,嵌套上限 64 层)。
 
-#### `Struct(fields: list[Field])` · `FixedArray(elem: TypeExpr, count: int)` · `VarArray(elem: TypeExpr)`
-复合类型。`Struct.fields` 是 `list[Field]`;`elem` 是任意嵌套类型;`count` 是定长(≥ 1)。
+```python
+schema.encode_row(row: dict) -> bytes
+schema.decode_row(buf: bytes | bytearray | memoryview) -> dict
+schema.to_dict() -> dict
+schema.to_json_bytes() -> bytes
+Schema.from_dict(d: dict) -> Schema            # 类方法
+Schema.from_json_bytes(raw: bytes) -> Schema   # 类方法
+```
 
-### 写
+```python
+Field(name: str, type: TypeExpr, nullable: bool = False, description: str | None = None)
+Struct(fields: list[Field])
+FixedArray(elem: TypeExpr, count: int)         # count >= 1
+VarArray(elem: TypeExpr)
+```
 
-#### `ChunkWriter.create(path: str | os.PathLike, schema: Schema, *, compression: str = "none", compression_level: int | None = None, encryption: str = "none", passphrase: str | bytes | None = None, kdf: tuple[int, int, int] | None = None, chunk_id: uuid.UUID | None = None, created_at: int | None = None) -> ChunkWriter`
-新建 chunk(排他创建 —— 已存在则 `FileExistsError`)并写入 header + schema。
+`type` 是**类型字符串**或复合类型。`nullable=True` 允许 `None`(或省略该 key)。
 
-| 参数 | 含义 |
-| --- | --- |
-| `compression` | `"none"` / `"lz4"` / `"zstd"` |
-| `compression_level` | 后端 level(zstd ~1–22,lz4 HC);`None` = 默认。writer 端,不存储 |
-| `encryption` | `"none"` / `"aes-256-xts"`(需 `passphrase`) |
-| `passphrase` | `str` / `bytes`;唯一的加密秘密 |
-| `kdf` | `(log2n, r, p)` scrypt 成本;默认 `(15, 8, 1)`;`log2n ≤ 32` |
-| `chunk_id` / `created_at` | 覆盖生成的 UUID / Unix 微秒时间戳 |
+**类型字符串** —— `u8 u16 u32 u64` · `i8 i16 i32 i64` · `f32 f64` · `bool` · `bytes` · `utf8` · `uuid` · `timestamp`
 
-#### `ChunkWriter.open(path: str | os.PathLike, *, passphrase: str | bytes | None = None, compression_level: int | None = None) -> ChunkWriter`
+</details>
+
+<details>
+<summary><b>ChunkWriter</b> —— 新建 chunk 并追加 entry</summary>
+
+```python
+ChunkWriter.create(
+    path: str | os.PathLike,
+    schema: Schema,
+    *,
+    compression: str = "none",              # "none" | "lz4" | "zstd"
+    compression_level: int | None = None,   # 后端 level;writer 端,不存储
+    encryption: str = "none",               # "none" | "aes-256-xts"(需 passphrase)
+    passphrase: str | bytes | None = None,  # 唯一的加密秘密
+    kdf: tuple[int, int, int] | None = None, # (log2n, r, p),默认 (15, 8, 1)
+    chunk_id: uuid.UUID | None = None,
+    created_at: int | None = None,          # Unix 微秒
+) -> ChunkWriter
+```
+
+新建 chunk —— 排他创建,已存在则抛 `FileExistsError` —— 并写入 header 和 schema。
+
+```python
+ChunkWriter.open(path, *, passphrase=None, compression_level=None) -> ChunkWriter
+```
+
 打开已有 chunk 以追加。加密则需 `passphrase`;脏 chunk 抛 `InvalidChunkError`(先 `repair()`),被别的 writer 锁住抛 `ColdCrateError`。
 
-#### `writer.append(resource_id: bytes, row: dict, *, compress: bool | None = None, encrypt: bool | None = None) -> AppendResult`
-把 `row`(匹配 schema 的 dict)序列化、可选压缩+加密、追加。`resource_id` 为 1–512 字节。`compress` / `encrypt` 默认跟随 chunk 设置;传 `False` 对本条跳过。返回落点。
+```python
+writer.append(resource_id: bytes, row: dict, *,
+              compress: bool | None = None, encrypt: bool | None = None) -> AppendResult
+writer.append_tombstone(resource_id: bytes) -> AppendResult
+writer.append_many(items: Iterable[tuple[bytes, dict]]) -> list[AppendResult]
+writer.flush(*, sync: bool = False) -> None
+writer.close(*, sync: bool = False) -> None
+```
 
-#### `writer.append_tombstone(resource_id: bytes) -> AppendResult`
-为 `resource_id` 追加一个删除标记(tombstone flag、空 payload)。
+`append` 把 `row`(按 schema 校验)序列化、可选压缩+加密、追加;`compress`/`encrypt` 默认跟随 chunk 设置,传 `False` 跳过。header 计数在 `flush`/`close` 提交(`sync=True` 加 `fsync`)。
 
-#### `writer.append_many(items: Iterable[tuple[bytes, dict]]) -> list[AppendResult]`
-对 `(resource_id, row)` 可迭代序列的 `append` 便捷封装。不隐式 flush。
+**属性** —— `header` · `schema` · `entry_count` · `tail_offset`
 
-#### `writer.flush(*, sync: bool = False) -> None` · `writer.close(*, sync: bool = False) -> None`
-提交 header 可变区计数(`sync=True` 则 `fsync`)。`close` 先 flush 再关(也是上下文管理器的退出)。属性:`header`、`schema`、`entry_count`、`tail_offset`。
+</details>
 
-#### `AppendResult`
-`offset: int`(entry 绝对偏移)· `checksum: int`(`resource_id ‖ 存储态 payload` 的 XXH64)。喂给你的 manifest。
+<details>
+<summary><b>ChunkReader</b> —— 按 offset 读或扫描</summary>
 
-### 读
+```python
+ChunkReader.open(path, *, passphrase=None, mmap=True) -> ChunkReader
+```
 
-#### `ChunkReader.open(path: str | os.PathLike, *, passphrase: str | bytes | None = None, mmap: bool = True) -> ChunkReader`
-打开 chunk 读取。`passphrase` 仅用于解码加密 chunk 的字段(header / `resource_id` / `scan_raw` 无需它)。`mmap=True` 内存映射便于随机访问。
+`passphrase` 仅用于解码加密 chunk 的字段;header、`resource_id`、`scan_raw` 无需它。`mmap=True` 内存映射便于随机访问。
 
-#### `reader.read_at(offset: int) -> Entry`
-按绝对 offset(来自 manifest)读单条 entry。校验 checksum(经 `Entry.checksum_ok` 报告,不抛)。offset 非合法 entry 抛 `InvalidEntryError`,加密却无密钥抛 `EncryptionError`。
+```python
+reader.read_at(offset: int) -> Entry
+reader.scan(*, verify: bool = True) -> Iterator[Entry]
+reader.scan_raw(*, verify: bool = True) -> Iterator[RawEntry]
+reader.close() -> None
+```
 
-#### `reader.scan(*, verify: bool = True) -> Iterator[Entry]`
-从头到尾产出解码后的 entry。`verify=True`(默认)逐条校验 checksum 并**跳过损坏 resync**(冷存储恢复);`verify=False` 更快,信任 framing,遇首个异常即停(`checksum_ok` 为 `None`)。
+- **`read_at`** —— 按绝对 offset(来自 manifest)读单条;完整性经 `Entry.checksum_ok` 报告,不抛。
+- **`scan`** —— 顺序产出每条解码 entry。`verify=True` 跳过损坏 resync(恢复);`verify=False` 更快、信任 framing、遇首个异常即停。
+- **`scan_raw`** —— 同 `scan`,但产出**存储态**(仍压缩/加密)payload;无需 passphrase。
 
-#### `reader.scan_raw(*, verify: bool = True) -> Iterator[RawEntry]`
-同 `scan`,但产出**存储态**(仍压缩/加密)payload —— 无需 passphrase。用于完整性巡检或拷贝。
+**属性** —— `header -> ChunkHeader` · `schema -> Schema | None`(无密钥打开加密 chunk 时为 `None`)
 
-属性:`header -> ChunkHeader`、`schema -> Schema | None`(无密钥打开加密 chunk 时为 `None`)。
+</details>
 
-#### `Entry`
-`offset: int` · `resource_id: bytes` · `fields: dict | None`(tombstone 时 `None`)· `checksum_ok: bool | None`(未校验时 `None`)· `flags: int`。属性:`tombstone`、`compressed`、`encrypted`。
+<details>
+<summary><b>结果与 header</b> —— <code>AppendResult</code>、<code>Entry</code>、<code>RawEntry</code>、<code>ChunkHeader</code></summary>
 
-#### `RawEntry`
-`offset` · `resource_id` · `payload: bytes`(存储态)· `checksum_ok` · `flags`,带同样的 flag 属性。
+```python
+AppendResult(offset: int, checksum: int)
+# 记进你的 manifest
 
-### 维护
+Entry(offset: int, resource_id: bytes, fields: dict | None,
+      checksum_ok: bool | None, flags: int)
+# .tombstone  .compressed  .encrypted —— tombstone 时 fields 为 None,
+# 未校验时 checksum_ok 为 None
 
-#### `coldcrate.repair(path: str | os.PathLike) -> RepairResult`
-恢复崩溃留下的脏 chunk:扫描最长合法连续序列(checksum 校验、无密钥)、截掉尾部残块、重写 header 计数。返回 `RepairResult(entry_count, tail_offset, truncated_bytes)`。
+RawEntry(offset: int, resource_id: bytes, payload: bytes,
+         checksum_ok: bool | None, flags: int)
+# payload 是存储态(压缩/加密)字节;flag 属性相同
 
-#### `ChunkHeader`
-`reader.header` / `writer.header` 返回的 frozen dataclass:`version, flags, chunk_id, created_at, schema_size, compression, encryption, kdf_salt, kdf_log2n, kdf_r, kdf_p`,外加 `entry_count` 和 `tail_offset`(`int` 或 `None` —— 非 `None` ⇒ 精确)以及 `data_start` 属性。
+ChunkHeader(version, flags, chunk_id, created_at, schema_size,
+            compression, encryption, kdf_salt, kdf_log2n, kdf_r, kdf_p,
+            entry_count, tail_offset)
+# .data_start;entry_count / tail_offset 为 int 或 None(非 None ⇒ 精确)
+```
 
-### 错误
+</details>
 
-全部派生自 **`ColdCrateError`**:
+<details>
+<summary><b><code>repair()</code> 与错误</b></summary>
+
+```python
+coldcrate.repair(path: str | os.PathLike) -> RepairResult
+RepairResult(entry_count: int, tail_offset: int, truncated_bytes: int)
+```
+
+恢复崩溃留下的脏 chunk:保留最长 checksum 合法前缀、截掉尾部垃圾、重写计数。
+
+所有异常派生自 **`ColdCrateError`**:
 
 | 异常 | 何时抛 |
 | --- | --- |
-| `InvalidChunkError` | 非合法 chunk(magic/version/header 损坏、schema 超大、追加时脏) |
+| `InvalidChunkError` | magic/version/header 损坏、schema 超大、或追加时脏 |
 | `InvalidEntryError` | entry 畸形/截断,或行不匹配 schema |
 | `SchemaError` | schema 非法,或行的值不匹配 |
-| `CompressionError` | 缺后端,或(解)压缩失败 |
+| `CompressionError` | 缺后端或(解)压缩失败 |
 | `EncryptionError` | 缺 passphrase/后端,或 KDF 参数非法 |
 
-### 常量
-`coldcrate.__version__` · `MAGIC`(`b"COLDCRT\0"`)· `FORMAT_VERSION`(`1`)。
+**常量** —— `coldcrate.__version__` · `MAGIC`(`b"COLDCRT\0"`)· `FORMAT_VERSION`(`1`)
+
+</details>
 
 ---
 
