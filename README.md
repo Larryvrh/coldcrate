@@ -1,20 +1,50 @@
-# ColdCrate
+<p align="center">
+  <img src="https://raw.githubusercontent.com/larryvrh/coldcrate/main/assets/logo.png" alt="ColdCrate" width="520">
+</p>
 
-A row-wise, **self-describing**, single-file **cold-storage** format for Python.
+<p align="center">
+  <b>A row-wise, self-describing, single-file format for cold storage.</b><br>
+  Structured rows + heavy blobs, archived once and read back by offset — with built-in compression and encryption.
+</p>
 
-A *chunk* is an append-only stream: a fixed header, an embedded JSON schema that
-fully describes every row, then a sequence of length-prefixed entries. Payloads
-can be **per-entry compressed** (LZ4 / Zstd) and **encrypted** (AES-256-XTS,
-derived from a passphrase). It is designed for datasets where each unit is a
-structured row plus a heavy blob — images, embeddings, documents — that you want
-to archive once and sample / read back by offset later.
+<p align="center">
+  <a href="https://pypi.org/project/coldcrate/"><img alt="PyPI" src="https://img.shields.io/pypi/v/coldcrate?color=2b7bba"></a>
+  <img alt="Python" src="https://img.shields.io/badge/python-3.9%2B-2b7bba">
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-2b7bba"></a>
+  <img alt="Format" src="https://img.shields.io/badge/format-v1-2b7bba">
+  <img alt="Dependencies" src="https://img.shields.io/badge/core%20deps-xxhash-2b7bba">
+</p>
 
-ColdCrate deliberately does **not** include an index. Fast lookup is the
-caller's job: keep an external manifest of `(resource_id, offset, …)` built from
-the `AppendResult` of each append (or rebuilt by a full `scan()`). Without a
-manifest the `resource_id` carries no semantics, so an index inside the file
-would be redundant; with one, the offset already lives in the manifest. The
-format stays a clean byte container.
+<p align="center">
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+---
+
+## What is ColdCrate?
+
+ColdCrate is a file **format** (and a small, dependency-light Python library) for archiving datasets where each record is a **structured row plus a heavy blob** — think images with metadata, embeddings, documents, model shards.
+
+A *chunk* is a single file: a small header, an **embedded JSON schema** that fully describes every row, then an **append-only** stream of length-prefixed entries. Each entry's payload can be **compressed** (LZ4 / Zstd) and **encrypted** (AES-256-XTS, derived from a passphrase) independently.
+
+```
+┌──────────────┬───────────────┬──────── append-only ────────────────┐
+│  Header 128B │  JSON schema  │  entry · entry · entry · entry · …   │
+└──────────────┴───────────────┴──────────────────────────────────────┘
+                  ▲ travels with the data — the file explains itself
+```
+
+It deliberately ships **no built-in index**. Fast lookup is the caller's job via an external manifest of `(resource_id, offset)` — so the format stays a clean, predictable byte container.
+
+## Why ColdCrate?
+
+- 📦 **Self-describing.** The schema lives in the file. Hand someone a chunk and they can read every field name, type, and description — no side-channel docs. `scan()` can fully rebuild a lost manifest.
+- 🧬 **Real types, real nesting.** `u8…u64 / i8…i64 / f32 / f64 / bool / bytes / utf8 / uuid / timestamp`, plus fixed/variable arrays and nested structs, arbitrarily composed.
+- 🗜️ **Compression built in.** Per-entry LZ4 or Zstd with a tunable level; skip it per-entry for already-compressed blobs.
+- 🔐 **Encryption built in.** AES-256-XTS keyed from a passphrase (random salt + scrypt in the header). The schema is encrypted too, so field names don't leak. Wrong passphrase fails fast at `open()`.
+- ➕ **Append-only, no seal.** Keep appending anytime; a crash never corrupts prior entries. Checksummed `scan()` recovers what's valid; `repair()` truncates trailing garbage.
+- 🧊 **Built for scale.** Streaming write/read (flat memory regardless of chunk size), 8-byte aligned for `mmap`, and embarrassingly parallel across chunks — multi-GB chunks, thousands of them, are the design target.
+- 🪶 **Light.** Core install pulls in only `xxhash`. Compression and crypto backends are optional extras, imported lazily.
 
 ## Install
 
@@ -26,16 +56,7 @@ pip install coldcrate[crypto]    # + AES-256-XTS encryption
 pip install coldcrate[all]       # everything
 ```
 
-Compression and encryption backends are optional and imported lazily; using one
-that isn't installed raises a clear error.
-
-Compression effort is tunable via `compression_level` on `create()` (zstd
-~1..22, lz4 HC level; `None` = backend default). It is a writer-side speed/ratio
-choice and is not stored — readers never need it:
-
-```python
-cc.ChunkWriter.create("data.coldcrate", schema, compression="zstd", compression_level=19)
-```
+Backends are imported lazily; using one you didn't install raises a clear `CompressionError` / `EncryptionError`.
 
 ## Quick start
 
@@ -57,10 +78,10 @@ schema = cc.Schema(
     ],
 )
 
-# write
+# --- write ---
 manifest = []
 with cc.ChunkWriter.create("images.coldcrate", schema, compression="zstd") as w:
-    r = w.append(b"img-001", {
+    res = w.append(b"img-001", {
         "source": "http://example.com/a.jpg",
         "category": "cat",
         "dimensions": {"width": 800, "height": 600},
@@ -68,91 +89,105 @@ with cc.ChunkWriter.create("images.coldcrate", schema, compression="zstd") as w:
         "embedding": None,
         "image_data": jpeg_bytes,
     })
-    manifest.append((b"img-001", r.offset))
+    manifest.append((b"img-001", res.offset))   # remember where it landed
 
-# random read via the manifest offset
+# --- read by offset (manifest-driven) ---
 with cc.ChunkReader.open("images.coldcrate") as r:
     entry = r.read_at(manifest[0][1])
     print(entry.fields["category"], entry.checksum_ok)
 
-    # or sweep everything
+    # or sweep everything in order
     for entry in r.scan():
         ...
 ```
 
+A **row is a `dict`** matching the schema: nested structs are nested dicts, arrays are lists. Validation is strict — out-of-range ints, wrong types, missing non-nullable fields, and unknown keys all raise `SchemaError` instead of being silently coerced.
+
+## When to use it — and when not to
+
+**Reach for ColdCrate when:**
+
+- You archive many structured records, each with a sizable blob, and read them back **by offset** (or by full scan) rather than by ad-hoc query.
+- You want **one self-contained file** that explains itself, optionally compressed and encrypted, with no database to run.
+- Your access pattern is **write-mostly-once, read-occasionally** — cold storage, dataset shipping, ML training shards.
+
+**Look elsewhere when:**
+
+| You need… | Use instead |
+| --- | --- |
+| Ad-hoc queries / secondary indexes | SQLite, DuckDB, a real DB |
+| Columnar analytics over wide tables | Parquet / Arrow |
+| In-place random update or delete | a mutable store (ColdCrate is append-only) |
+| Authentication against active tampering, out of the box | add an HMAC/signature yourself (XTS has no MAC — see [Encryption](#encryption)) |
+| Reading one sub-field without touching the rest | — reads decode the **whole** row eagerly |
+| A non-Python reader today | — only the Python implementation exists (the format is simple, though) |
+
+## Core concepts
+
+- **Chunk** — one file. Created once with a fixed header + schema, then appended to.
+- **Schema** — the row definition, embedded as JSON. One schema per chunk; every entry conforms to it.
+- **resource_id** — an opaque per-entry handle (1–512 bytes), always stored in plaintext (even in encrypted chunks), used to reference entries from a manifest.
+- **Manifest** — *your* external index: typically `(resource_id, chunk_path, offset, …)` rows you collect from each `append()`. ColdCrate has no built-in index because without a manifest a `resource_id` has no meaning to look up, and with one the offset already lives there. A full `scan()` rebuilds it.
+
+## Guide
+
+### Schema & types
+
+Primitives are strings; composites are helper objects, nesting arbitrarily.
+
+| Type | Python value |
+| --- | --- |
+| `u8 u16 u32 u64 i8 i16 i32 i64` | `int` (range-checked) |
+| `f32 f64` | `float` |
+| `bool` | `bool` (strict — not `0/1`) |
+| `bytes` | `bytes` / `bytearray` / `memoryview` |
+| `utf8` | `str` |
+| `uuid` | `uuid.UUID` (or 16 bytes) |
+| `timestamp` | `int` — Unix microseconds (no timezone magic) |
+| `Struct([Field, …])` | nested `dict` |
+| `FixedArray(elem, n)` | `list` of exactly `n` |
+| `VarArray(elem)` | `list` of any length |
+
+Any `Field` can be `nullable=True` (value `None`, or omit the key). Nesting is capped at 64 levels and the embedded schema at 8 MiB on read, so a pathological or hostile schema raises a clean error instead of exhausting the stack. A single variable-length field (`bytes`/`utf8`/array) is bounded by a u32 length prefix (~4 GiB).
+
+### Compression
+
+Set per chunk; opt out per entry. The level is a writer-side speed/ratio knob and is **not** stored (decompression never needs it).
+
+```python
+cc.ChunkWriter.create("c.coldcrate", schema, compression="zstd", compression_level=19)
+...
+w.append(rid, row, compress=False)   # this blob is already compressed (e.g. JPEG)
+```
+
 ### Encryption
 
-The passphrase is the only secret you supply. A random salt and scrypt
-parameters are stored in the header, so the file describes how to re-derive its
-own key.
+The **passphrase is the only secret you supply.** A random salt and scrypt parameters are stored in the header, so the file fully describes how to re-derive its own key; the same passphrase yields different ciphertext across chunks.
 
 ```python
 with cc.ChunkWriter.create(
     "secret.coldcrate", schema,
     compression="zstd", encryption="aes-256-xts", passphrase="correct horse",
+    kdf=(18, 8, 1),                  # optional: raise scrypt log2n for cold storage
 ) as w:
     w.append(b"k", {...})
 
 with cc.ChunkReader.open("secret.coldcrate", passphrase="correct horse") as r:
-    entry = r.read_at(off)            # decrypted transparently
+    entry = r.read_at(off)           # decrypted transparently
 ```
 
-When a chunk is encrypted, its **schema is encrypted too** — field names and
-types are as sensitive as the values. Opening **without** the passphrase still
-works for header inspection, `resource_id`, integrity checks, and `scan_raw()`
-(stored bytes); the schema (`reader.schema` is `None`) and decoded fields need
-the key. A wrong passphrase is rejected at `open()` time, because the schema
-fails to decrypt.
+When a chunk is encrypted, its **schema is encrypted too** — field names are as sensitive as values. A keyless `open()` still exposes the header, `resource_id`s, integrity checks, and `scan_raw()` (stored bytes), but `reader.schema is None` and field decoding needs the key. A **wrong passphrase fails at `open()`** (the schema won't decrypt).
 
-For cold storage, consider raising the scrypt cost so offline passphrase
-guessing is proportionally more expensive — the default `(log2n, r, p) =
-(15, 8, 1)` is the interactive-login default, and key derivation happens rarely
-for archival data:
+> **Threat model.** AES-256-XTS provides confidentiality, not authentication (length-preserving → nowhere for a MAC). The XXH64 checksum detects *corruption*, not *tampering* (it's unkeyed). If active modification is in scope, layer an HMAC or signature over the chunk yourself.
 
-```python
-cc.ChunkWriter.create(
-    path, schema, encryption="aes-256-xts", passphrase=pw, kdf=(18, 8, 1),
-)
-```
+### Deletion (tombstones)
 
-> **Threat model:** AES-256-XTS provides confidentiality, not authentication
-> (the payload length is preserved, leaving nowhere to store a MAC). The XXH64
-> checksum detects *corruption*, not *tampering*. If your threat model includes
-> active modification, layer an HMAC or signature over the chunk yourself.
-
-## Type system
-
-Primitives: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool bytes utf8 uuid timestamp`
-(`timestamp` is Unix microseconds, an `i64`). Composites nest arbitrarily:
-
-| Python helper | meaning |
-| --- | --- |
-| `Struct([Field(...), ...])` | nested record (a `dict` value) |
-| `FixedArray(elem, n)` | fixed-length array (a `list` of `n`) |
-| `VarArray(elem)` | variable-length array (a `list`) |
-
-Any `Field` may be `nullable=True` (value `None`, or omit the key).
-
-Validation is strict: out-of-range integers, wrong Python types, missing
-non-nullable fields, and unknown field names all raise `SchemaError` rather than
-being silently coerced. Nesting is capped at 64 levels and the embedded schema
-block at 8 MiB on read, so a pathological or hostile schema (e.g. from an
-untrusted chunk) raises a clean `SchemaError`/`InvalidChunkError` instead of
-exhausting the stack.
-
-## Deletion (tombstones)
-
-The format is append-only, so deletion is logical. `append_tombstone(rid)` writes
-a marker (the tombstone flag, an empty payload) for a `resource_id`; a reader
-returns it as an `Entry` with `tombstone is True` and `fields is None`. Resolving
-deletions is caller logic, like `resource_id` uniqueness — the usual rule is "the
-latest entry per `resource_id` wins, and a tombstone means it is deleted":
+Append-only ⇒ deletion is logical. `append_tombstone(rid)` writes a marker (tombstone flag, empty payload); a reader returns it with `tombstone is True` and `fields is None`. Resolution is caller logic, like `resource_id` uniqueness:
 
 ```python
 w.append(b"img-001", {...})
-w.append_tombstone(b"img-001")   # later marker logically deletes img-001
+w.append_tombstone(b"img-001")       # later marker logically deletes it
 
-# rebuild live state from a scan
 live = {}
 for e in r.scan():
     if e.tombstone:
@@ -161,40 +196,19 @@ for e in r.scan():
         live[e.resource_id] = e.offset
 ```
 
-## Durability and recovery
+### Durability & recovery
 
-`append()` writes the entry and nothing else. The header's `entry_count` /
-`tail_offset` counters are committed on `flush()` / `close()`; `flush(sync=True)`
-adds `fsync`. `tail_offset` is written last and acts as a commit marker:
+`append()` writes the entry and nothing else. The header's `entry_count` / `tail_offset` counters are committed on `flush()` / `close()`; `flush(sync=True)` adds `fsync`. `tail_offset` is written last as a commit marker: a reader trusts the cached counters **only** if `tail_offset == file size`, otherwise both read as `None` — never a misleading stale value.
 
-- A reader trusts the cached counters **only** if `tail_offset == file size`.
-  Otherwise `header.entry_count` and `header.tail_offset` read as `None` —
-  never a misleading stale value.
-- After a crash, `coldcrate.repair(path)` scans the longest valid contiguous run
-  of entries (validated by checksum, no passphrase needed), truncates any
-  trailing partial bytes, and rewrites the counters. `ChunkWriter.open()` refuses
-  to append to a dirty chunk until you do this.
+After a crash, `coldcrate.repair(path)` scans the longest valid run of entries (checksum-validated, no passphrase needed), truncates trailing partial bytes, and rewrites the counters. `ChunkWriter.open()` refuses to append to a dirty chunk until you do this. A corrupt chunk never crashes the reader: `scan()` resyncs past damage and yields what's valid; any malformed input raises a clean `ColdCrateError`.
 
-## Concurrency
+### Concurrency
 
-One chunk has a single writer: `create()`/`open()` take a best-effort
-advisory exclusive lock (`fcntl.flock` where available), so a second writer fails
-fast with a `ColdCrateError` instead of interleaving and corrupting the file.
-`create()` is also an exclusive create (a second `create` raises
-`FileExistsError`). Readers take no lock — many `ChunkReader`s (and threads
-sharing one) can read concurrently, including while a writer appends. Parallelism
-across chunks is unrestricted: each chunk is an independent file.
+One chunk has a **single writer**: `create()` / `open()` take a best-effort advisory exclusive lock (`fcntl.flock` where available), so a second writer fails fast instead of interleaving. **Readers take no lock** — many `ChunkReader`s (and threads sharing one, since `read_at` is positional) can read concurrently, including while a writer appends. Parallelism across chunks is unrestricted: each chunk is an independent file.
 
-## Performance and scale
+### Performance & scale
 
-ColdCrate is streaming: one entry is in memory at a time for both writing and
-scanning, so memory stays flat regardless of chunk or dataset size, and a single
-chunk can far exceed RAM. Horizontal throughput comes from sharding a dataset
-across many chunks and writing them in parallel processes — each chunk is an
-independent file.
-
-Indicative single-core throughput (20k × 8 KiB random-payload entries, on a
-developer host — your numbers depend on data and hardware):
+ColdCrate is streaming — one entry in memory at a time for both write and scan — so memory stays flat regardless of chunk or dataset size, and a single chunk can far exceed RAM. Indicative single-core throughput (20k × 8 KiB random-payload entries; your numbers depend on data and hardware):
 
 | pipeline | write | scan | random `read_at` |
 | --- | --- | --- | --- |
@@ -202,43 +216,151 @@ developer host — your numbers depend on data and hardware):
 | + zstd | ~480 MiB/s | ~1.2 GiB/s | ~120k ops/s |
 | + AES-256-XTS | ~350 MiB/s | ~430 MiB/s | ~34k ops/s |
 
-Encryption is the dominant per-entry cost: a fresh per-unit key + cipher per
-16 MiB XTS unit, so one setup per entry for payloads up to 16 MiB and a handful
-for larger blobs. Since chunks are independent, aggregate write throughput
-scales with cores: on a 22-core host, 8 parallel encrypted + zstd writers reach
-~1.4 GiB/s aggregate versus ~250 MiB/s for one. For multi-TB datasets, shard
-across chunks and run roughly one writer per core (or per machine).
+Encryption is the dominant per-entry cost. Because chunks are independent, **aggregate write throughput scales with cores** — on a 22-core host, 8 parallel encrypted+zstd writers reach ~1.4 GiB/s vs ~250 MiB/s for one. For multi-TB datasets, shard across chunks and run roughly one writer per core (or per machine):
 
-A single entry is processed wholly in memory, so a very large payload (hundreds
-of MB to GB) transiently uses a few times its size in RAM during
-compress/encrypt and decode — ensure headroom for GB-scale blobs. A single
-variable-length field (`bytes`/`utf8`) is capped at ~4 GiB by its u32 length
-prefix; split anything larger across entries.
+```python
+from concurrent.futures import ProcessPoolExecutor
 
-Keyless `scan_raw()` (integrity patrol) runs at ~320k entries/s regardless of
-compression/encryption, so a whole archive can be checksum-verified without keys.
+def write_shard(task):
+    path, rows = task
+    with cc.ChunkWriter.create(path, SCHEMA, compression="zstd") as w:
+        for rid, row in rows:
+            w.append(rid, row)
 
-Each open `ChunkReader` holds one file descriptor and one mmap — both cheap, so
-pooling thousands of open readers is fine. The only ceilings are configurable
-limits, not real overhead: the `ulimit -n` soft limit (often 1024 by default —
-raise it if you exceed it) and, for mmaps, Linux `vm.max_map_count` (~65k). mmap
-residency is reclaimable page cache, not retained RAM. For **encrypted** chunks,
-keep readers open: `open()` runs scrypt (tens of ms at the default cost, more if
-you raised `log2n`), which dwarfs any fd concern — reusing a reader across reads
-matters far more than closing it. `read_at` is stateless and positional, so one
-reader can be shared across threads. Closing as you go only helps for a one-pass
-sweep over tens of thousands of chunks where you'd rather not raise `ulimit`.
+with ProcessPoolExecutor(max_workers=16) as ex:
+    list(ex.map(write_shard, shard_tasks))
+```
 
 Measure on your own hardware:
 
 ```bash
-python benchmarks/bench.py                          # compression x encryption matrix
+python benchmarks/bench.py                          # compression × encryption matrix
 python benchmarks/bench.py --codec                  # pure encode/decode throughput
 python benchmarks/bench.py --parallel-chunks 16     # multi-process scaling
 python benchmarks/bench.py --stress --target-gb 10  # sustained large write
 python benchmarks/gil_scaling_probe.py              # why encryption isn't threaded
 ```
 
+## Caveats & gotchas
+
+Things worth knowing before you depend on it:
+
+- **No built-in index.** You must keep a manifest of offsets, or `scan()` to find things. This is by design.
+- **No authentication.** XTS protects confidentiality only; the checksum is unkeyed. Layer your own MAC/signature if tampering is a threat.
+- **Reads decode the whole row.** There's no lazy/partial field access — fetching one sub-field still materializes the entire entry.
+- **Big single payloads use a few × their size in RAM** transiently during compress/encrypt/decode. A single variable-length field caps at ~4 GiB; split larger blobs across entries.
+- **Encrypted random access: reuse the reader.** `open()` runs scrypt (tens of ms). Opening per read makes the KDF dominate — keep readers open / pool them.
+- **Compression `level` isn't stored**; it only affects the writer. Decompression works regardless.
+- **One writer per chunk.** Concurrent writers are blocked where `flock` exists, undefined where it doesn't (e.g. Windows) — keep single-writer discipline yourself there.
+- **Pre-1.0 format.** The on-disk layout (`FORMAT_VERSION = 1`) may change before 1.0; no cross-version compatibility guarantee yet.
+
+---
+
+## API reference
+
+Everything is re-exported from the top-level `coldcrate` package (`import coldcrate as cc`).
+
+### Schema definition
+
+#### `Schema(fields, description=None, version=1)`
+The row definition embedded in a chunk. Validated on construction (`SchemaError` on a bad shape; nesting capped at 64).
+
+| | |
+| --- | --- |
+| `fields: list[Field]` | ordered field definitions (serialisation order) |
+| `description: str \| None` | optional human description |
+| `version: int` | schema-format version (default `1`) |
+
+Methods: `encode_row(row: dict) -> bytes`, `decode_row(buf) -> dict`, `to_dict() -> dict`, `to_json_bytes() -> bytes`, and classmethods `from_dict(d) -> Schema`, `from_json_bytes(raw) -> Schema`.
+
+#### `Field(name, type, nullable=False, description=None)`
+One field. `type` is a type string or a composite (`Struct` / `FixedArray` / `VarArray`). `nullable=True` allows `None` (or omitting the key).
+
+#### Type strings
+`"u8" "u16" "u32" "u64" "i8" "i16" "i32" "i64" "f32" "f64" "bool" "bytes" "utf8" "uuid" "timestamp"`
+
+#### `Struct(fields)` · `FixedArray(elem, count)` · `VarArray(elem)`
+Composite types. `Struct.fields` is a `list[Field]`; `elem` is any nested type; `count` is the fixed length (≥ 1).
+
+### Writing
+
+#### `ChunkWriter.create(path, schema, *, compression="none", compression_level=None, encryption="none", passphrase=None, kdf=None, chunk_id=None, created_at=None) -> ChunkWriter`
+Create a new chunk (exclusive create — `FileExistsError` if it exists) and write its header + schema.
+
+| param | meaning |
+| --- | --- |
+| `compression` | `"none"` / `"lz4"` / `"zstd"` |
+| `compression_level` | backend level (zstd ~1–22, lz4 HC); `None` = default. Writer-side, not stored |
+| `encryption` | `"none"` / `"aes-256-xts"` (requires `passphrase`) |
+| `passphrase` | `str` / `bytes`; the only encryption secret |
+| `kdf` | `(log2n, r, p)` scrypt cost; default `(15, 8, 1)`. `log2n ≤ 32` |
+| `chunk_id` / `created_at` | override the generated UUID / Unix-µs timestamp |
+
+#### `ChunkWriter.open(path, *, passphrase=None, compression_level=None) -> ChunkWriter`
+Open an existing chunk to append more entries. Requires the `passphrase` if encrypted; raises `InvalidChunkError` on a dirty chunk (call `repair()` first), `ColdCrateError` if another writer holds the lock.
+
+#### `writer.append(resource_id, row, *, compress=None, encrypt=None) -> AppendResult`
+Serialize `row` (a dict matching the schema), optionally compress + encrypt, and append it. `resource_id` is 1–512 bytes. `compress` / `encrypt` default to the chunk's settings; pass `False` to skip for this entry. Returns where it landed.
+
+#### `writer.append_tombstone(resource_id) -> AppendResult`
+Append a deletion marker (tombstone flag, empty payload) for `resource_id`.
+
+#### `writer.append_many(items) -> list[AppendResult]`
+Convenience over `append` for an iterable of `(resource_id, row)` pairs. No implicit flush.
+
+#### `writer.flush(*, sync=False)` · `writer.close(*, sync=False)`
+Commit the mutable header counters (and `fsync` if `sync=True`). `close` flushes then closes (also a context-manager exit). Properties: `header`, `schema`, `entry_count`, `tail_offset`.
+
+#### `AppendResult`
+`offset: int` (absolute offset of the entry) · `checksum: int` (XXH64 of `resource_id ‖ stored payload`). Feed these into your manifest.
+
+### Reading
+
+#### `ChunkReader.open(path, *, passphrase=None, mmap=True) -> ChunkReader`
+Open a chunk for reading. `passphrase` is needed only to decode fields of an encrypted chunk (header / `resource_id` / `scan_raw` work without it). `mmap=True` memory-maps for random access.
+
+#### `reader.read_at(offset) -> Entry`
+Read a single entry by absolute offset (from a manifest). Verifies the checksum (reported via `Entry.checksum_ok`, never raised). Raises `InvalidEntryError` if the offset isn't a valid entry, `EncryptionError` if encrypted and opened without a key.
+
+#### `reader.scan(*, verify=True) -> Iterator[Entry]`
+Yield decoded entries from start to end. `verify=True` (default) checksums each entry and **resyncs past corruption** (cold-storage recovery); `verify=False` is faster, trusts the framing, and stops at the first anomaly (`checksum_ok` is `None`).
+
+#### `reader.scan_raw(*, verify=True) -> Iterator[RawEntry]`
+Like `scan` but yields **stored** (still compressed/encrypted) payloads — needs no passphrase. Use for integrity patrol or copying.
+
+Properties: `header -> ChunkHeader`, `schema -> Schema | None` (`None` for an encrypted chunk opened without the passphrase).
+
+#### `Entry`
+`offset: int` · `resource_id: bytes` · `fields: dict | None` (`None` for a tombstone) · `checksum_ok: bool | None` (`None` if unverified) · `flags: int`. Properties: `tombstone`, `compressed`, `encrypted`.
+
+#### `RawEntry`
+`offset` · `resource_id` · `payload: bytes` (stored form) · `checksum_ok` · `flags`, with the same flag properties.
+
+### Maintenance
+
+#### `coldcrate.repair(path) -> RepairResult`
+Recover a chunk left dirty by a crash: scan the longest valid contiguous run (checksum-validated, keyless), truncate trailing partial bytes, and rewrite the header counters. Returns `RepairResult(entry_count, tail_offset, truncated_bytes)`.
+
+#### `ChunkHeader`
+Frozen dataclass returned by `reader.header` / `writer.header`: `version, flags, chunk_id, created_at, schema_size, compression, encryption, kdf_salt, kdf_log2n, kdf_r, kdf_p`, plus `entry_count` and `tail_offset` (both `int` or `None` — non-`None` ⇒ exact) and a `data_start` property.
+
+### Errors
+
+All derive from **`ColdCrateError`**:
+
+| exception | raised when |
+| --- | --- |
+| `InvalidChunkError` | not a valid chunk (bad magic/version/header, oversized schema, dirty on append) |
+| `InvalidEntryError` | a malformed / truncated entry, or a row that doesn't fit the schema |
+| `SchemaError` | invalid schema, or a row value that doesn't match it |
+| `CompressionError` | missing backend, or a (de)compression failure |
+| `EncryptionError` | missing passphrase/backend, or bad KDF parameters |
+
+### Constants
+`coldcrate.__version__` · `MAGIC` (`b"COLDCRT\0"`) · `FORMAT_VERSION` (`1`).
+
+---
+
 ## License
 
-MIT.
+[MIT](LICENSE) © larryvrh
