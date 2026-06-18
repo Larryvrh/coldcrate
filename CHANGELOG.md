@@ -40,6 +40,6 @@ before 1.0.0.
   compression/crypto backends are optional extras.
 - Benchmarks (`benchmarks/bench.py`, `gil_scaling_probe.py`) and a 78-test suite.
 
-[Unreleased]: https://github.com/larryvrh/coldcrate/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/larryvrh/coldcrate/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/larryvrh/coldcrate/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Larryvrh/coldcrate/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Larryvrh/coldcrate/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Larryvrh/coldcrate/releases/tag/v0.1.0
