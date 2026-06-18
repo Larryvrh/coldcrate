@@ -35,7 +35,7 @@ lz4 = ["lz4>=4.0"]
 zstd = ["zstandard>=0.21"]
 crypto = ["cryptography>=41"]
 all = ["lz4>=4.0", "zstandard>=0.21", "cryptography>=41"]
-dev = ["pytest>=7.0", "lz4>=4.0", "zstandard>=0.21", "cryptography>=41"]
+dev = ["pytest>=7.0", "mypy>=1.0", "lz4>=4.0", "zstandard>=0.21", "cryptography>=41"]
 
 [project.urls]
 Homepage = "https://github.com/larryvrh/coldcrate"
@@ -50,3 +50,8 @@ include = ["src/coldcrate", "README.md", "LICENSE", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.mypy]
+files = ["src/coldcrate"]
+disallow_untyped_defs = true
+ignore_missing_imports = true   # xxhash / lz4 / zstandard / cryptography ship no stubs

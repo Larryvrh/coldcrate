@@ -88,22 +88,31 @@ MAX_SCHEMA_DEPTH = 64
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class FixedArray:
+    """A fixed-length homogeneous array of ``count`` elements of type ``elem``."""
+
     elem: "TypeExpr"
     count: int
 
 
 @dataclass(frozen=True)
 class VarArray:
+    """A variable-length array of elements of type ``elem`` (u32 count prefix)."""
+
     elem: "TypeExpr"
 
 
 @dataclass(frozen=True)
 class Struct:
+    """A nested record; its value is a ``dict`` keyed by the field names."""
+
     fields: List["Field"]
 
 
 @dataclass(frozen=True)
 class Field:
+    """One named field. ``type`` is a type string or a composite type;
+    ``nullable=True`` allows ``None`` (or omitting the key)."""
+
     name: str
     type: "TypeExpr"
     nullable: bool = False
@@ -115,6 +124,9 @@ TypeExpr = Union[str, FixedArray, VarArray, Struct]
 
 @dataclass(frozen=True)
 class Schema:
+    """The row definition embedded in a chunk. Validated on construction
+    (``SchemaError`` on a bad shape; nesting capped at 64 levels)."""
+
     fields: List[Field]
     description: "str | None" = None
     version: int = 1
@@ -124,6 +136,7 @@ class Schema:
 
     # -- JSON round-trip ---------------------------------------------------- #
     def to_dict(self) -> Dict[str, Any]:
+        """Return the schema as a JSON-serialisable dict."""
         out: Dict[str, Any] = {"version": self.version}
         if self.description is not None:
             out["description"] = self.description
@@ -132,6 +145,7 @@ class Schema:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Schema":
+        """Build a :class:`Schema` from its dict form (inverse of ``to_dict``)."""
         if "fields" not in d or not isinstance(d["fields"], list):
             raise SchemaError("schema must contain a 'fields' list")
         return cls(
@@ -141,6 +155,7 @@ class Schema:
         )
 
     def to_json_bytes(self) -> bytes:
+        """Serialise the schema to the UTF-8 JSON form stored in the chunk."""
         # indent=2 keeps the embedded schema human-readable in a hexdump; the
         # schema is written once so its size is irrelevant next to the payload.
         text = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
@@ -148,6 +163,8 @@ class Schema:
 
     @classmethod
     def from_json_bytes(cls, raw: bytes) -> "Schema":
+        """Parse a schema from its embedded JSON bytes (raises ``SchemaError``
+        on invalid or pathologically deep JSON)."""
         try:
             d = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -159,11 +176,15 @@ class Schema:
 
     # -- row codec ---------------------------------------------------------- #
     def encode_row(self, row: Dict[str, Any]) -> bytes:
+        """Serialise a row dict to bytes. Strictly validated — out-of-range
+        ints, wrong types, missing non-nullable fields, and unknown keys all
+        raise ``SchemaError``."""
         out = bytearray()
         _encode_fields(self.fields, row, out)
         return bytes(out)
 
     def decode_row(self, buf: Union[bytes, bytearray, memoryview]) -> Dict[str, Any]:
+        """Deserialise bytes (produced by :meth:`encode_row`) back into a row dict."""
         mv = memoryview(buf)
         value, pos = _decode_fields(self.fields, mv, 0)
         if pos != len(mv):
@@ -311,7 +332,7 @@ def _encode_type(t: TypeExpr, v: Any, out: bytearray, where: str) -> None:
         raise SchemaError(f"unsupported type at {where!r}")
 
 
-def _encode_array_elems(elem: TypeExpr, values, out: bytearray, where: str) -> None:
+def _encode_array_elems(elem: TypeExpr, values: Any, out: bytearray, where: str) -> None:
     # numeric fast path: homogeneous primitive arrays via array.array
     if isinstance(elem, str) and elem in _ARRAY_CODE:
         try:
@@ -406,7 +427,9 @@ def _decode_type(t: TypeExpr, mv: memoryview, pos: int, where: str) -> Tuple[Any
     raise InvalidEntryError(f"unsupported type at {where!r}")  # pragma: no cover
 
 
-def _decode_array_elems(elem: TypeExpr, count: int, mv: memoryview, pos: int, where: str):
+def _decode_array_elems(
+    elem: TypeExpr, count: int, mv: memoryview, pos: int, where: str
+) -> Tuple[List[Any], int]:
     if isinstance(elem, str) and elem in _ARRAY_CODE:
         size = _PRIM_STRUCT[elem].size
         raw = _take(mv, pos, size * count)

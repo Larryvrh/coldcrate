@@ -29,7 +29,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import hashlib
-from typing import Union
+from typing import Any, Optional, Union
 
 from .errors import EncryptionError
 
@@ -60,6 +60,7 @@ _Bytes = Union[bytes, bytearray, memoryview]
 # --------------------------------------------------------------------------- #
 # best-effort memory hygiene (no-op where libc/mlock is unavailable)
 # --------------------------------------------------------------------------- #
+_libc: Optional["ctypes.CDLL"]
 try:
     _libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 except Exception:  # pragma: no cover - platform dependent
@@ -155,7 +156,7 @@ def _unit_key(master: bytes, entry_offset: int, unit_index: int) -> bytes:
 _CIPHERS = None
 
 
-def _ciphers():
+def _ciphers() -> Any:
     # Resolve the backend once; this sits in the per-unit hot path.
     global _CIPHERS
     if _CIPHERS is None:

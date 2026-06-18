@@ -7,7 +7,7 @@ import time
 import uuid as _uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple, Union
 
 from . import compression as _comp
 from . import crypto as _crypto
@@ -26,7 +26,12 @@ _Bytes = Union[bytes, bytearray, memoryview]
 
 @dataclass(frozen=True)
 class AppendResult:
-    """Returned by :meth:`ChunkWriter.append`; feed these into a manifest."""
+    """The location of an appended entry; record it in your manifest.
+
+    Attributes:
+        offset: Absolute byte offset of the entry, for :meth:`ChunkReader.read_at`.
+        checksum: XXH64 of ``resource_id`` concatenated with the stored payload.
+    """
 
     offset: int
     checksum: int
@@ -34,6 +39,14 @@ class AppendResult:
 
 @dataclass(frozen=True)
 class RepairResult:
+    """The outcome of :func:`repair`.
+
+    Attributes:
+        entry_count: Number of valid entries recovered.
+        tail_offset: New end-of-data offset after truncation.
+        truncated_bytes: How many trailing bytes were discarded.
+    """
+
     entry_count: int
     tail_offset: int
     truncated_bytes: int
@@ -51,7 +64,7 @@ class ChunkWriter:
 
     def __init__(
         self,
-        file,
+        file: BinaryIO,
         header: _fmt.ChunkHeader,
         schema: Schema,
         master: Optional[bytearray],
@@ -88,17 +101,41 @@ class ChunkWriter:
         chunk_id: Optional[_uuid.UUID] = None,
         created_at: Optional[int] = None,
     ) -> "ChunkWriter":
-        """Create a new chunk.
+        """Create a new chunk file and write its header and schema.
 
-        ``compression_level`` tunes the algorithm's effort (zstd ~1..22, lz4 HC
-        level); ``None`` is the backend default. It is a writer-side choice and
-        is not stored — readers never need it.
+        The compression and encryption *algorithms*, the KDF parameters, and the
+        salt are written into the header, so the chunk is self-describing: a
+        reader re-derives everything from the file and never needs them passed
+        back. The ``compression_level`` and ``passphrase`` are the only inputs
+        that are *not* stored.
 
-        ``kdf`` overrides the scrypt cost as ``(log2n, r, p)`` (default
-        ``(15, 8, 1)``).  The params are stored in the header, so the file stays
-        self-describing.  For cold storage, where key derivation happens rarely,
-        raising ``log2n`` (e.g. to 17–20) makes offline passphrase guessing
-        proportionally more expensive.
+        Args:
+            path: Filesystem path for the new chunk. Opened exclusively; an
+                existing path raises ``FileExistsError``.
+            schema: The :class:`~coldcrate.Schema` every appended row must match.
+            compression: Algorithm applied per entry: ``"none"``, ``"lz4"``, or
+                ``"zstd"``. Recorded in the header.
+            compression_level: Backend effort (zstd ~1–22, lz4 HC level); ``None``
+                uses the backend default. Writer-side only and not stored —
+                decompression never needs it.
+            encryption: ``"none"`` or ``"aes-256-xts"``. The latter requires
+                ``passphrase``. Recorded in the header.
+            passphrase: The sole encryption secret (``str`` or ``bytes``). Never
+                stored; required again at read time to decode fields.
+            kdf: scrypt cost as ``(log2n, r, p)``; defaults to ``(15, 8, 1)``.
+                ``log2n`` must be in ``1..32``. Stored in the header.
+            chunk_id: Override the generated UUIDv4 (e.g. for reproducible files).
+            created_at: Override the creation time (Unix microseconds).
+
+        Returns:
+            An open :class:`ChunkWriter` positioned to append.
+
+        Raises:
+            EncryptionError: ``encryption`` is enabled without a ``passphrase``,
+                ``kdf`` is invalid, or ``kdf`` is given without encryption.
+            CompressionError: the requested compression backend is not installed,
+                or ``compression_level`` is given without compression.
+            FileExistsError: ``path`` already exists.
         """
         if not isinstance(schema, Schema):
             raise TypeError("schema must be a coldcrate.Schema")
@@ -207,7 +244,28 @@ class ChunkWriter:
         passphrase: Union[str, bytes, None] = None,
         compression_level: Optional[int] = None,
     ) -> "ChunkWriter":
-        """Open an existing chunk to append more entries (a writer only appends)."""
+        """Open an existing chunk to append more entries.
+
+        A writer only ever appends, so there is no read mode here. The chunk's
+        compression and encryption settings come from its header; only secrets
+        and writer-side knobs are passed.
+
+        Args:
+            path: Path to an existing, cleanly-closed chunk.
+            passphrase: Required if the chunk is encrypted (to decode its schema
+                and key the new entries); ignored otherwise.
+            compression_level: Effort for entries appended in this session; see
+                :meth:`create`. Not stored.
+
+        Returns:
+            An open :class:`ChunkWriter` positioned at the end of the chunk.
+
+        Raises:
+            InvalidChunkError: the file is not a valid chunk, or it was left in a
+                dirty state by a crash (call :func:`coldcrate.repair` first).
+            EncryptionError: the chunk is encrypted but no ``passphrase`` was given.
+            ColdCrateError: another writer holds the advisory lock on the chunk.
+        """
         from .reader import _open_header_schema  # local import avoids a cycle
 
         file = Path(path).open("r+b")
@@ -225,6 +283,9 @@ class ChunkWriter:
                 raise EncryptionError(
                     "chunk is encrypted; open() requires the passphrase"
                 )
+            # schema is only None for an encrypted chunk opened without a key,
+            # which the check above has already rejected
+            assert schema is not None
             file.seek(file_size)
             return cls(
                 file,
@@ -269,6 +330,30 @@ class ChunkWriter:
         compress: Optional[bool] = None,
         encrypt: Optional[bool] = None,
     ) -> AppendResult:
+        """Serialise a row, optionally compress and encrypt it, and append it.
+
+        Args:
+            resource_id: Opaque per-entry handle, 1–512 bytes, stored in plaintext.
+            row: A dict whose keys and value types match the chunk's schema.
+                Nested structs are nested dicts; arrays are lists.
+            compress: Whether to compress this entry. ``None`` follows the chunk's
+                compression setting; pass ``False`` to store an already-compressed
+                blob verbatim.
+            encrypt: Whether to encrypt this entry. ``None`` follows the chunk's
+                encryption setting.
+
+        Returns:
+            An :class:`AppendResult` with the entry's absolute ``offset`` and
+            ``checksum`` — record these in your manifest.
+
+        Raises:
+            SchemaError: ``row`` does not match the schema (wrong type, missing
+                non-nullable field, out-of-range integer, or unknown key).
+            ValueError: ``resource_id`` length is outside ``1..512``.
+            CompressionError: ``compress=True`` but the chunk has no compression
+                algorithm.
+            EncryptionError: ``encrypt=True`` but the chunk is not encrypted.
+        """
         if self._closed:
             raise ColdCrateError("writer is closed")
         rid = self._check_rid(resource_id)
@@ -287,6 +372,7 @@ class ChunkWriter:
         raw = self._schema.encode_row(row)
         blob = _comp.compress(self._comp_id, raw, level=self._comp_level) if do_comp else raw
         if do_enc:
+            assert self._master_view is not None  # do_enc implies the chunk is keyed
             stored = _crypto.encrypt_payload(self._master_view, self._tail, blob)
         else:
             stored = bytes(blob)
@@ -299,13 +385,22 @@ class ChunkWriter:
         return self._write_entry(rid, stored, flags)
 
     def append_tombstone(self, resource_id: _Bytes) -> AppendResult:
-        """Append a deletion marker for ``resource_id``: an entry with the
-        tombstone flag and an empty payload.
+        """Append a logical-deletion marker for ``resource_id``.
 
-        Interpretation is the caller's, the same way resource_id uniqueness is —
-        the usual convention is "the latest entry for a resource_id wins, and a
-        tombstone means it is logically deleted". The marker carries no row, so
-        it is exempt from the schema; readers return ``fields=None`` for it.
+        Writes an entry with the tombstone flag and an empty payload (exempt from
+        the schema). Resolving deletions is the caller's job, the same way
+        ``resource_id`` uniqueness is: the usual convention is "the latest entry
+        for a ``resource_id`` wins, and a tombstone means it is deleted". Readers
+        return such an entry with ``tombstone=True`` and ``fields=None``.
+
+        Args:
+            resource_id: The handle to mark deleted (1–512 bytes).
+
+        Returns:
+            An :class:`AppendResult` for the marker entry.
+
+        Raises:
+            ValueError: ``resource_id`` length is outside ``1..512``.
         """
         if self._closed:
             raise ColdCrateError("writer is closed")
@@ -341,18 +436,36 @@ class ChunkWriter:
     def append_many(
         self, items: Iterable[Tuple[_Bytes, Dict[str, Any]]]
     ) -> List[AppendResult]:
-        """Append a sequence of ``(resource_id, row)`` pairs.  No implicit flush."""
+        """Append many entries, a convenience wrapper over :meth:`append`.
+
+        Args:
+            items: An iterable of ``(resource_id, row)`` pairs, each appended with
+                the chunk's default compression/encryption.
+
+        Returns:
+            One :class:`AppendResult` per item, in order. There is no implicit
+            flush — call :meth:`flush` or :meth:`close` to commit the header.
+
+        Raises:
+            SchemaError | ValueError | CompressionError | EncryptionError: as
+                :meth:`append`, for the offending item.
+        """
         return [self.append(rid, row) for rid, row in items]
 
     # ------------------------------------------------------------------ #
     # durability
     # ------------------------------------------------------------------ #
     def flush(self, *, sync: bool = False) -> None:
-        """Commit pending entries and the mutable header counters.
+        """Commit buffered entries and the mutable header counters.
 
         Writes ``entry_count`` first, then ``tail_offset`` (the commit marker),
-        each followed by a flush — and, when ``sync`` is set, an ``fsync`` —
-        so the tail can never reach disk ahead of the count.
+        each followed by a flush, so the tail can never reach disk ahead of the
+        count. Until a flush, a concurrent reader sees the header as "unknown"
+        rather than stale.
+
+        Args:
+            sync: If ``True``, also ``fsync`` after each counter write, making the
+                committed state durable across power loss (at a latency cost).
         """
         if self._closed:
             return
@@ -374,6 +487,15 @@ class ChunkWriter:
         self._file.seek(self._tail)  # restore the append position
 
     def close(self, *, sync: bool = False) -> None:
+        """Flush, close the file, and wipe the derived key.
+
+        Commits the header counters (see :meth:`flush`), releases the file and
+        its advisory lock, and zeroes the in-memory master key. Idempotent, and
+        invoked automatically on context-manager exit.
+
+        Args:
+            sync: Forwarded to the final :meth:`flush` for power-loss durability.
+        """
         if self._closed:
             return
         try:
@@ -390,11 +512,11 @@ class ChunkWriter:
     def __enter__(self) -> "ChunkWriter":
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
 
-def _lock_exclusive(file) -> None:
+def _lock_exclusive(file: BinaryIO) -> None:
     """Best-effort advisory exclusive lock so two writers can't interleave into
     one chunk and corrupt it. A no-op where flock is unavailable (e.g. Windows),
     so single-writer discipline remains the caller's responsibility there."""
@@ -423,13 +545,22 @@ def _encryption_name_to_id(name: str) -> int:
 def repair(path: Union[str, os.PathLike]) -> RepairResult:
     """Recover a chunk left dirty by a crash and rewrite its header counters.
 
-    Scans the longest valid contiguous run of entries from the data start
-    (validating each by checksum — no passphrase needed, since the checksum
-    covers the stored ciphertext), truncates any trailing incomplete bytes, and
-    commits the recomputed ``entry_count`` / ``tail_offset``.
+    Scans the longest valid contiguous run of entries from the data start,
+    validating each by checksum (no passphrase needed — the checksum covers the
+    stored ciphertext), truncates any trailing incomplete bytes, and commits the
+    recomputed ``entry_count`` / ``tail_offset``. This keeps the longest *valid
+    prefix*: if corruption sits in the middle of the chunk, everything after it
+    is discarded.
 
-    Note: this keeps the longest *valid prefix*.  If corruption sits in the
-    middle of the chunk, everything after it is discarded.
+    Args:
+        path: Path to the chunk to repair in place.
+
+    Returns:
+        A :class:`RepairResult` with the recovered ``entry_count``, the new
+        ``tail_offset``, and how many ``truncated_bytes`` were removed.
+
+    Raises:
+        InvalidChunkError: ``path`` is not a valid ColdCrate chunk.
     """
     from .reader import _read_header
 

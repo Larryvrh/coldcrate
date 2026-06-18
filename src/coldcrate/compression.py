@@ -16,7 +16,7 @@ region when encryption is also enabled, so it never leaks the plaintext size.
 from __future__ import annotations
 
 import struct
-from typing import Union
+from typing import Any, Union
 
 from .errors import CompressionError
 
@@ -48,7 +48,7 @@ def id_to_name(algo_id: int) -> str:
         raise CompressionError(f"unknown compression id {algo_id}") from None
 
 
-def _lz4():
+def _lz4() -> Any:
     try:
         import lz4.block as block  # type: ignore
     except ImportError:
@@ -58,7 +58,7 @@ def _lz4():
     return block
 
 
-def _zstd():
+def _zstd() -> Any:
     try:
         import zstandard  # type: ignore
     except ImportError:
@@ -93,10 +93,10 @@ def compress(algo_id: int, raw: _Bytes, *, level: int | None = None) -> bytes:
     try:
         if algo_id == LZ4:
             block = _lz4()
-            kwargs = {"store_size": False}
             if level is not None:
-                kwargs["compression"] = level
-            data = block.compress(raw, **kwargs)
+                data = block.compress(raw, store_size=False, compression=level)
+            else:
+                data = block.compress(raw, store_size=False)
         elif algo_id == ZSTD:
             zstandard = _zstd()
             cctx = zstandard.ZstdCompressor(level=3 if level is None else level)

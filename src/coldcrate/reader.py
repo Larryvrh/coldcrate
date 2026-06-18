@@ -6,7 +6,7 @@ import mmap as _mmap
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Union
+from typing import Any, BinaryIO, Dict, Iterator, Optional, Tuple, Union
 
 from . import compression as _comp
 from . import crypto as _crypto
@@ -18,8 +18,17 @@ from .schema import Schema
 
 @dataclass(frozen=True)
 class Entry:
-    """A decoded entry.  ``checksum_ok`` is ``None`` when verification was
-    skipped; ``fields`` is ``None`` for a tombstone (deletion marker)."""
+    """A decoded entry.
+
+    Attributes:
+        offset: Absolute byte offset of the entry in the chunk.
+        resource_id: The entry's opaque handle.
+        fields: The decoded row, or ``None`` for a tombstone (deletion marker).
+        checksum_ok: ``True``/``False`` integrity result, or ``None`` if the
+            checksum was not verified (``scan(verify=False)``).
+        flags: Raw entry flag bits; prefer the ``tombstone`` / ``compressed`` /
+            ``encrypted`` properties.
+    """
 
     offset: int
     resource_id: bytes
@@ -42,7 +51,15 @@ class Entry:
 
 @dataclass(frozen=True)
 class RawEntry:
-    """An entry with its payload left in stored form (not decrypted/decompressed)."""
+    """An entry whose payload is left in stored form (not decrypted/decompressed).
+
+    Attributes:
+        offset: Absolute byte offset of the entry in the chunk.
+        resource_id: The entry's opaque handle.
+        payload: The stored payload bytes, exactly as on disk.
+        checksum_ok: As :class:`Entry`.
+        flags: As :class:`Entry`.
+    """
 
     offset: int
     resource_id: bytes
@@ -74,9 +91,9 @@ class ChunkReader:
 
     def __init__(
         self,
-        file,
+        file: BinaryIO,
         header: _fmt.ChunkHeader,
-        schema: Schema,
+        schema: Optional[Schema],
         master: Optional[bytearray],
         mm: Optional[_mmap.mmap],
     ) -> None:
@@ -101,6 +118,25 @@ class ChunkReader:
         passphrase: Union[str, bytes, None] = None,
         mmap: bool = True,
     ) -> "ChunkReader":
+        """Open a chunk for reading.
+
+        Args:
+            path: Path to an existing chunk.
+            passphrase: Needed only to decode the fields of an encrypted chunk.
+                Without it the header, ``resource_id``s, integrity checks, and
+                :meth:`scan_raw` still work, but :attr:`schema` is ``None`` and
+                field decoding raises.
+            mmap: If ``True`` (default), memory-map the file for efficient random
+                access; pass ``False`` to use positional reads instead.
+
+        Returns:
+            An open :class:`ChunkReader`.
+
+        Raises:
+            InvalidChunkError: ``path`` is not a valid ColdCrate chunk.
+            EncryptionError: the passphrase is given but wrong (the schema fails
+                to decrypt).
+        """
         file = Path(path).open("rb")
         try:
             header, schema, master = _open_header_schema(file, passphrase)
@@ -141,7 +177,7 @@ class ChunkReader:
     # ------------------------------------------------------------------ #
     # decode pipeline (stored payload -> row dict)
     # ------------------------------------------------------------------ #
-    def _decode(self, offset: int, flags: int, stored) -> Dict[str, Any]:
+    def _decode(self, offset: int, flags: int, stored: bytes) -> Dict[str, Any]:
         if self._schema is None:
             raise EncryptionError(
                 "chunk schema is encrypted; reopen with the passphrase to decode entries"
@@ -161,6 +197,22 @@ class ChunkReader:
     # random access
     # ------------------------------------------------------------------ #
     def read_at(self, offset: int) -> Entry:
+        """Read a single entry by its absolute offset.
+
+        Args:
+            offset: Absolute byte offset of the entry, as returned by
+                :class:`AppendResult` and stored in a manifest.
+
+        Returns:
+            The decoded :class:`Entry`. Its ``checksum_ok`` reports integrity; a
+            mismatch is reported there, not raised.
+
+        Raises:
+            InvalidEntryError: ``offset`` is not the start of a valid entry, or
+                the entry is truncated.
+            EncryptionError: the chunk is encrypted and was opened without a
+                passphrase.
+        """
         if offset < self._data_start:
             raise InvalidEntryError("offset is before the entry region")
         if offset + _fmt.PREAMBLE_SIZE > self._file_size:
@@ -192,16 +244,23 @@ class ChunkReader:
     # sequential scan
     # ------------------------------------------------------------------ #
     def scan(self, *, verify: bool = True) -> Iterator[Entry]:
-        """Yield decoded entries from start to end.
+        """Iterate over every decoded entry from start to end.
 
-        ``verify=True`` (default): every yielded entry is checksum-validated;
-        on any framing or checksum failure the scanner resyncs byte-by-byte,
-        so a corrupt region is skipped rather than aborting the whole scan
-        (cold-storage recovery behaviour).
+        Args:
+            verify: If ``True`` (default), every yielded entry is checksum-
+                validated and, on any framing or checksum failure, the scanner
+                resyncs byte-by-byte — a corrupt region is skipped rather than
+                aborting the scan (cold-storage recovery). If ``False``, the
+                framing is trusted, the checksum is skipped (``checksum_ok`` is
+                ``None``), and iteration stops at the first anomaly; faster, but
+                no recovery.
 
-        ``verify=False``: trust the framing, skip the checksum (``checksum_ok``
-        is ``None``), and stop at the first structural anomaly.  Faster, but no
-        recovery.
+        Yields:
+            One :class:`Entry` per valid entry, in file order.
+
+        Raises:
+            EncryptionError: the chunk is encrypted and was opened without the
+                passphrase (use :meth:`scan_raw` for a keyless pass).
         """
         for offset, flags, rid, stored, ok in self._walk(verify):
             fields = None if (flags & _fmt.FLAG_TOMBSTONE) else self._decode(offset, flags, stored)
@@ -214,8 +273,17 @@ class ChunkReader:
             )
 
     def scan_raw(self, *, verify: bool = True) -> Iterator[RawEntry]:
-        """Like :meth:`scan` but yields stored (still encrypted/compressed)
-        payloads.  Needs no passphrase — useful for integrity patrol or copying.
+        """Iterate over entries with payloads left in stored form.
+
+        Like :meth:`scan`, but yields the payload still compressed/encrypted, so
+        it needs no passphrase — useful for integrity patrol or copying a chunk
+        without the key.
+
+        Args:
+            verify: Same meaning as in :meth:`scan`.
+
+        Yields:
+            One :class:`RawEntry` per entry, in file order.
         """
         for offset, flags, rid, stored, ok in self._walk(verify):
             yield RawEntry(
@@ -226,7 +294,9 @@ class ChunkReader:
                 flags=flags,
             )
 
-    def _walk(self, verify: bool):
+    def _walk(
+        self, verify: bool
+    ) -> Iterator[Tuple[int, int, bytes, bytes, Optional[bool]]]:
         pos = self._data_start
         size = self._file_size
         while pos + _fmt.PREAMBLE_SIZE <= size:
@@ -257,6 +327,8 @@ class ChunkReader:
             pos = _fmt.align8(entry_end)
 
     def close(self) -> None:
+        """Release the mmap, file descriptor, and derived key. Idempotent; also
+        invoked by the context-manager exit."""
         if self._closed:
             return
         if self._mm is not None:
@@ -273,11 +345,11 @@ class ChunkReader:
     def __enter__(self) -> "ChunkReader":
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
 
-def _read_header(file) -> _fmt.ChunkHeader:
+def _read_header(file: BinaryIO) -> _fmt.ChunkHeader:
     """Parse just the 128-byte header (cleartext; no schema, no key needed)."""
     file.seek(0)
     raw = file.read(_fmt.HEADER_SIZE)
@@ -285,7 +357,9 @@ def _read_header(file) -> _fmt.ChunkHeader:
     return _fmt.parse_header(raw, file_size)
 
 
-def _open_header_schema(file, passphrase):
+def _open_header_schema(
+    file: BinaryIO, passphrase: Union[str, bytes, None]
+) -> Tuple[_fmt.ChunkHeader, Optional[Schema], Optional[bytearray]]:
     """Read header, derive the master key (if encrypted + passphrase), and read
     the schema — decrypting it when the chunk is encrypted.
 

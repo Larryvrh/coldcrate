@@ -42,6 +42,8 @@ import struct
 import uuid
 from dataclasses import dataclass
 
+from .errors import InvalidChunkError
+
 MAGIC = b"COLDCRT\x00"
 FORMAT_VERSION = 1
 HEADER_SIZE = 128
@@ -211,7 +213,7 @@ def pack_preamble(rid_len: int, flags: int, payload_len: int, checksum: int) -> 
     return _PREAMBLE.pack(ENTRY_MAGIC, rid_len, flags, payload_len, checksum)
 
 
-def unpack_preamble(raw) -> "tuple[int, int, int, int, int]":
+def unpack_preamble(raw: bytes) -> "tuple[int, int, int, int, int]":
     """Return (entry_magic, rid_len, flags, payload_len, checksum)."""
     return _PREAMBLE.unpack(raw)
 
@@ -220,9 +222,7 @@ def valid_rid_len(rid_len: int) -> bool:
     return MIN_RID_LEN <= rid_len <= MAX_RID_LEN
 
 
-def _invalid(msg: str):
-    from .errors import InvalidChunkError
-
+def _invalid(msg: str) -> InvalidChunkError:
     return InvalidChunkError(msg)
 
 
