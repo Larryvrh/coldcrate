@@ -233,8 +233,10 @@ Measure on your own hardware:
 
 ```bash
 python benchmarks/bench.py                          # compression x encryption matrix
+python benchmarks/bench.py --codec                  # pure encode/decode throughput
 python benchmarks/bench.py --parallel-chunks 16     # multi-process scaling
 python benchmarks/bench.py --stress --target-gb 10  # sustained large write
+python benchmarks/gil_scaling_probe.py              # why encryption isn't threaded
 ```
 
 ## License

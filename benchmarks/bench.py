@@ -244,6 +244,52 @@ def parallel_chunks(args, tmpdir):
         f"(vs ~single-core/chunk; scales with cores)")
 
 
+def bench_codec(args):
+    """Pure schema encode/decode throughput (no I/O, no crypto/compression) for a
+    blob-heavy row and a structure-heavy row — isolates the codec cost."""
+    rng = random.Random(0)
+
+    blob = cc.Schema(fields=[
+        cc.Field("source", "utf8"), cc.Field("category", "utf8"),
+        cc.Field("dims", cc.Struct([cc.Field("w", "u32"), cc.Field("h", "u32")])),
+        cc.Field("tags", cc.VarArray("utf8")),
+        cc.Field("embedding", cc.FixedArray("f32", 768)),
+        cc.Field("image_data", "bytes"),
+    ])
+    def blob_row(i):
+        return {"source": f"http://x/{i}", "category": ("a", "b")[i % 2],
+                "dims": {"w": 800, "h": 600}, "tags": ["a", "b", "c"],
+                "embedding": [rng.random() for _ in range(768)],
+                "image_data": os.urandom(args.payload_size)}
+
+    nested = cc.Schema(fields=[
+        cc.Field("id", "u64"),
+        cc.Field("items", cc.VarArray(cc.Struct([
+            cc.Field("name", "utf8"), cc.Field("value", "f64"),
+            cc.Field("flags", cc.VarArray("u8")),
+        ]))),
+    ])
+    K = 200
+    def nested_row(i):
+        return {"id": i, "items": [
+            {"name": f"k{j}", "value": j * 0.5, "flags": [j % 256, (j + 1) % 256]}
+            for j in range(K)]}
+
+    log(f"codec: blob payload={args.payload_size}B, nested {K} structs/row")
+    for label, schema, make, n, elems in [
+        ("blob-heavy ", blob, blob_row, min(args.entries, 4000), None),
+        ("struct-heavy", nested, nested_row, min(args.entries, 2000), K),
+    ]:
+        rows = [make(i) for i in range(n)]
+        enc = [schema.encode_row(r) for r in rows]  # warm
+        t0 = time.perf_counter(); enc = [schema.encode_row(r) for r in rows]; te = time.perf_counter() - t0
+        t0 = time.perf_counter(); [schema.decode_row(b) for b in enc]; td = time.perf_counter() - t0
+        mb = sum(len(b) for b in enc) / MiB
+        extra = f", {n * elems / td:,.0f} nested-structs/s" if elems else ""
+        log(f"  {label}: encode {n / te:8.0f} rows/s ({mb / te:6.0f} MiB/s) | "
+            f"decode {n / td:8.0f} rows/s ({mb / td:6.0f} MiB/s){extra}")
+
+
 def main():
     p = argparse.ArgumentParser(description="ColdCrate throughput benchmark")
     p.add_argument("--entries", type=int, default=20000)
@@ -259,8 +305,14 @@ def main():
     p.add_argument("--parallel-chunks", type=int, default=0,
                    help="run N worker processes each writing chunks (scaling demo)")
     p.add_argument("--chunks-per-worker", type=int, default=2)
+    p.add_argument("--codec", action="store_true",
+                   help="pure encode/decode throughput for blob- vs structure-heavy rows")
     p.add_argument("--tmpdir", default=None)
     args = p.parse_args()
+
+    if args.codec:
+        bench_codec(args)
+        return
 
     import tempfile
     tmpdir = args.tmpdir or tempfile.mkdtemp(prefix="coldcrate-bench-")
