@@ -130,11 +130,11 @@ def test_rid_length_bounds(tmp_path):
         w.append(b"x" * 512, {"category": "x", "width": 1, "blob": b"y"})  # ok
 
 
-def test_open_append(tmp_path):
+def test_open(tmp_path):
     path = tmp_path / "a.coldcrate"
     with cc.ChunkWriter.create(path, simple_schema()) as w:
         o1 = w.append(b"first", {"category": "a", "width": 1, "blob": b"1"}).offset
-    with cc.ChunkWriter.open_append(path) as w:
+    with cc.ChunkWriter.open(path) as w:
         assert w.entry_count == 1
         o2 = w.append(b"second", {"category": "b", "width": 2, "blob": b"2"}).offset
     assert o2 > o1

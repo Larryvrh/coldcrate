@@ -200,13 +200,14 @@ class ChunkWriter:
         )
 
     @classmethod
-    def open_append(
+    def open(
         cls,
         path: Union[str, os.PathLike],
         *,
         passphrase: Union[str, bytes, None] = None,
         compression_level: Optional[int] = None,
     ) -> "ChunkWriter":
+        """Open an existing chunk to append more entries (a writer only appends)."""
         from .reader import _open_header_schema  # local import avoids a cycle
 
         file = Path(path).open("r+b")
@@ -222,7 +223,7 @@ class ChunkWriter:
                 )
             if header.encryption != 0 and master is None:
                 raise EncryptionError(
-                    "chunk is encrypted; open_append requires the passphrase"
+                    "chunk is encrypted; open() requires the passphrase"
                 )
             file.seek(file_size)
             return cls(

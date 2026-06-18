@@ -151,12 +151,12 @@ adds `fsync`. `tail_offset` is written last and acts as a commit marker:
   never a misleading stale value.
 - After a crash, `coldcrate.repair(path)` scans the longest valid contiguous run
   of entries (validated by checksum, no passphrase needed), truncates any
-  trailing partial bytes, and rewrites the counters. `open_append()` refuses to
-  append to a dirty chunk until you do this.
+  trailing partial bytes, and rewrites the counters. `ChunkWriter.open()` refuses
+  to append to a dirty chunk until you do this.
 
 ## Concurrency
 
-One chunk has a single writer: `create()`/`open_append()` take a best-effort
+One chunk has a single writer: `create()`/`open()` take a best-effort
 advisory exclusive lock (`fcntl.flock` where available), so a second writer fails
 fast with a `ColdCrateError` instead of interleaving and corrupting the file.
 `create()` is also an exclusive create (a second `create` raises

@@ -74,13 +74,13 @@ def test_repair_truncates_trailing_partial(tmp_path):
         assert r.header.entry_count == 5
 
 
-def test_open_append_refuses_dirty(tmp_path):
+def test_open_refuses_dirty(tmp_path):
     path = tmp_path / "a.coldcrate"
     _write_n(path, 3, flush=False)
     with pytest.raises(cc.InvalidChunkError):
-        cc.ChunkWriter.open_append(path)
+        cc.ChunkWriter.open(path)
     cc.repair(path)
-    with cc.ChunkWriter.open_append(path) as w:  # now clean
+    with cc.ChunkWriter.open(path) as w:  # now clean
         assert w.entry_count == 3
 
 

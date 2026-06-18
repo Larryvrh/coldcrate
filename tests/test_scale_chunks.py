@@ -137,9 +137,9 @@ def test_second_writer_is_locked_out(tmp_path):
         w1.append(b"k", {"c": 0, "i": 0})
         # a concurrent appender on the same (locked) chunk must fail fast
         with pytest.raises(cc.ColdCrateError):
-            cc.ChunkWriter.open_append(path)
+            cc.ChunkWriter.open(path)
     # once the first writer releases, appending works again
-    with cc.ChunkWriter.open_append(path) as w2:
+    with cc.ChunkWriter.open(path) as w2:
         w2.append(b"k2", {"c": 1, "i": 1})
     with cc.ChunkReader.open(path) as r:
         assert sorted(e.resource_id for e in r.scan()) == [b"k", b"k2"]

@@ -120,15 +120,15 @@ def test_kdf_without_encryption_rejected(tmp_path):
         cc.ChunkWriter.create(tmp_path / "x.coldcrate", schema(), kdf=(16, 8, 1))
 
 
-def test_open_append_encrypted_needs_passphrase(tmp_path):
+def test_open_encrypted_needs_passphrase(tmp_path):
     path = tmp_path / "e.coldcrate"
     with cc.ChunkWriter.create(
         path, schema(), encryption="aes-256-xts", passphrase="pw"
     ) as w:
         w.append(b"k", {"secret": "a", "blob": b"1"})
     with pytest.raises(cc.EncryptionError):
-        cc.ChunkWriter.open_append(path)
-    with cc.ChunkWriter.open_append(path, passphrase="pw") as w:
+        cc.ChunkWriter.open(path)
+    with cc.ChunkWriter.open(path, passphrase="pw") as w:
         w.append(b"k2", {"secret": "b", "blob": b"2"})
     with cc.ChunkReader.open(path, passphrase="pw") as r:
         assert sorted(e.resource_id for e in r.scan()) == [b"k", b"k2"]
