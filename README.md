@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/larryvrh/coldcrate/main/assets/logo.png" alt="ColdCrate" width="520">
+  <img src="https://raw.githubusercontent.com/Larryvrh/coldcrate/main/assets/logo.png" alt="ColdCrate" width="520">
 </p>
 
 <p align="center">

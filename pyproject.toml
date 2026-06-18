@@ -38,9 +38,9 @@ all = ["lz4>=4.0", "zstandard>=0.21", "cryptography>=41"]
 dev = ["pytest>=7.0", "mypy>=1.0", "lz4>=4.0", "zstandard>=0.21", "cryptography>=41"]
 
 [project.urls]
-Homepage = "https://github.com/larryvrh/coldcrate"
-Repository = "https://github.com/larryvrh/coldcrate"
-Issues = "https://github.com/larryvrh/coldcrate/issues"
+Homepage = "https://github.com/Larryvrh/coldcrate"
+Repository = "https://github.com/Larryvrh/coldcrate"
+Issues = "https://github.com/Larryvrh/coldcrate/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/coldcrate"]
