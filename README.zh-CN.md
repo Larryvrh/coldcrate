@@ -45,6 +45,7 @@ ColdCrate 是一种文件**格式**(以及一个轻量、依赖极少的 Python 
 - ➕ **只追加、无 seal。** 随时可继续追加;崩溃绝不破坏已有 entry。带 checksum 的 `scan()` 恢复一切合法数据;`repair()` 截掉尾部垃圾。
 - 🧊 **为规模而生。** 流式读写(内存与 chunk 大小无关恒定平坦)、8 字节对齐便于 `mmap`、跨 chunk 天然并行 —— 数 GB 的 chunk、成千上万个,正是设计目标。
 - 🪶 **轻量。** 核心安装只拉 `xxhash`。压缩和加密后端是可选 extras,用到才懒加载。
+- 🔎 **完全类型化。** 附带 `py.typed`(PEP 561)、mypy 严格模式零问题,你的 type checker 能看到每个签名。
 
 ## 安装
 
@@ -129,6 +130,22 @@ with cc.ChunkReader.open("images.coldcrate") as r:
 - **resource_id** —— 每条 entry 的不透明句柄(1–512 字节),**始终明文存储**(加密 chunk 也是),用于从 manifest 引用 entry。
 - **Manifest** —— **你的**外部索引:通常是从每次 `append()` 收集的 `(resource_id, chunk_path, offset, …)`。ColdCrate 不内置索引,因为没有 manifest 时 resource_id 无从查起,有 manifest 时 offset 已经在里面了。全量 `scan()` 可重建它。
 
+## 什么存进 crate、什么由你提供
+
+chunk 是自描述的:读取它所需的算法和参数都写进了 header 和 schema,所以打开时无从指错、也就不会静默读出垃圾。
+
+| `create()` 时设的 | 存进 chunk? | 读取时需要传? |
+| --- | --- | --- |
+| `schema` | ✅ 内嵌 JSON | 否 —— 从文件读 |
+| `compression` 算法 | ✅ header | 否 |
+| `encryption` 算法 | ✅ header | 否 |
+| `kdf` 参数 + 随机 salt | ✅ header | 否 |
+| `chunk_id`、`created_at` | ✅ header | 否 |
+| `compression_level` | ❌ 仅 writer 端 | 永不需要 —— 解压用不上 |
+| `passphrase` | ❌ 它是秘密 | **是**,加密 chunk 才需要 |
+
+所以你传给 `ChunkReader.open()` 的**只有** `passphrase`,且仅加密 chunk 需要。你无法"传错"压缩/加密算法、level 或 KDF —— 它们来自文件而非你。**错误 passphrase 在 `open()` 即快速失败**(加密的 schema 解不出),绝不静默读出垃圾。
+
 ## 指南
 
 ### Schema 与类型
@@ -208,15 +225,15 @@ for e in r.scan():
 
 ### 性能与规模
 
-ColdCrate 是流式的 —— 读写都是一次一条 entry 在内存里 —— 所以内存与 chunk/数据集大小无关恒定平坦,单个 chunk 可远超 RAM。单核参考吞吐(20k × 8 KiB 随机 payload;实际取决于数据和硬件):
+ColdCrate 是流式的 —— 读写都是一次一条 entry 在内存里 —— 所以内存与 chunk/数据集大小无关恒定平坦,单个 chunk 可远超 RAM。单核参考吞吐,**512 KiB 不可压缩 payload**(真实的 entry 尺寸,已压缩媒体;实际取决于数据和硬件):
 
 | 管线 | 写 | scan | 随机 `read_at` |
 | --- | --- | --- | --- |
-| 明文 | ~1.0 GiB/s | ~1.5 GiB/s | ~145k ops/s |
-| + zstd | ~480 MiB/s | ~1.2 GiB/s | ~120k ops/s |
-| + AES-256-XTS | ~350 MiB/s | ~430 MiB/s | ~34k ops/s |
+| 明文 | ~2.5 GiB/s | ~3.8 GiB/s | ~4.3 GiB/s |
+| + zstd | ~1.7 GiB/s | ~3.3 GiB/s | ~3.5 GiB/s |
+| + AES-256-XTS | ~1.0 GiB/s | ~2.0 GiB/s | ~2.1 GiB/s |
 
-加密是逐条的主要成本。因为 chunk 独立,**聚合写吞吐随核数扩展** —— 22 核机器上 8 个并行 加密+zstd writer 达 ~1.4 GiB/s,单个约 ~250 MiB/s。TB 级数据集就分片到多 chunk、每核(或每机)一个 writer:
+这个尺寸下受内存带宽限制。加密大致把写吞吐砍半;entry 很小(几 KiB)时差距会大得多,因为瓶颈变成每条的 cipher 构造而非 AES 本身 —— 所以 entry 别切太碎。因为 chunk 独立,**聚合吞吐随核数扩展** —— 22 核机器上 8 个并行 加密+zstd writer 达 ~3.5 GiB/s,单个约 ~700 MiB/s(~5×)。TB 级数据集就分片到多 chunk、每核(或每机)一个 writer:
 
 ```python
 from concurrent.futures import ProcessPoolExecutor
@@ -258,11 +275,11 @@ python benchmarks/gil_scaling_probe.py              # 为什么加密不上多�
 
 ## API 参考
 
-一切都从顶层 `coldcrate` 包重导出(`import coldcrate as cc`)。
+一切都从顶层 `coldcrate` 包重导出(`import coldcrate as cc`)。本包附带 `py.typed`(PEP 561)且完全注解,mypy / pyright 能解析下面每个签名。
 
 ### Schema 定义
 
-#### `Schema(fields, description=None, version=1)`
+#### `Schema(fields: list[Field], description: str | None = None, version: int = 1)`
 内嵌在 chunk 里的行定义。构造时校验(形状非法抛 `SchemaError`;嵌套上限 64)。
 
 | | |
@@ -271,20 +288,20 @@ python benchmarks/gil_scaling_probe.py              # 为什么加密不上多�
 | `description: str \| None` | 可选人类描述 |
 | `version: int` | schema 格式版本(默认 `1`) |
 
-方法:`encode_row(row: dict) -> bytes`、`decode_row(buf) -> dict`、`to_dict() -> dict`、`to_json_bytes() -> bytes`,以及类方法 `from_dict(d) -> Schema`、`from_json_bytes(raw) -> Schema`。
+方法:`encode_row(row: dict) -> bytes`、`decode_row(buf: bytes | bytearray | memoryview) -> dict`、`to_dict() -> dict`、`to_json_bytes() -> bytes`,以及类方法 `from_dict(d: dict) -> Schema`、`from_json_bytes(raw: bytes) -> Schema`。
 
-#### `Field(name, type, nullable=False, description=None)`
+#### `Field(name: str, type: TypeExpr, nullable: bool = False, description: str | None = None)`
 一个字段。`type` 是类型字符串或复合类型(`Struct` / `FixedArray` / `VarArray`)。`nullable=True` 允许 `None`(或省略该 key)。
 
 #### 类型字符串
 `"u8" "u16" "u32" "u64" "i8" "i16" "i32" "i64" "f32" "f64" "bool" "bytes" "utf8" "uuid" "timestamp"`
 
-#### `Struct(fields)` · `FixedArray(elem, count)` · `VarArray(elem)`
+#### `Struct(fields: list[Field])` · `FixedArray(elem: TypeExpr, count: int)` · `VarArray(elem: TypeExpr)`
 复合类型。`Struct.fields` 是 `list[Field]`;`elem` 是任意嵌套类型;`count` 是定长(≥ 1)。
 
 ### 写
 
-#### `ChunkWriter.create(path, schema, *, compression="none", compression_level=None, encryption="none", passphrase=None, kdf=None, chunk_id=None, created_at=None) -> ChunkWriter`
+#### `ChunkWriter.create(path: str | os.PathLike, schema: Schema, *, compression: str = "none", compression_level: int | None = None, encryption: str = "none", passphrase: str | bytes | None = None, kdf: tuple[int, int, int] | None = None, chunk_id: uuid.UUID | None = None, created_at: int | None = None) -> ChunkWriter`
 新建 chunk(排他创建 —— 已存在则 `FileExistsError`)并写入 header + schema。
 
 | 参数 | 含义 |
@@ -296,19 +313,19 @@ python benchmarks/gil_scaling_probe.py              # 为什么加密不上多�
 | `kdf` | `(log2n, r, p)` scrypt 成本;默认 `(15, 8, 1)`;`log2n ≤ 32` |
 | `chunk_id` / `created_at` | 覆盖生成的 UUID / Unix 微秒时间戳 |
 
-#### `ChunkWriter.open(path, *, passphrase=None, compression_level=None) -> ChunkWriter`
+#### `ChunkWriter.open(path: str | os.PathLike, *, passphrase: str | bytes | None = None, compression_level: int | None = None) -> ChunkWriter`
 打开已有 chunk 以追加。加密则需 `passphrase`;脏 chunk 抛 `InvalidChunkError`(先 `repair()`),被别的 writer 锁住抛 `ColdCrateError`。
 
-#### `writer.append(resource_id, row, *, compress=None, encrypt=None) -> AppendResult`
+#### `writer.append(resource_id: bytes, row: dict, *, compress: bool | None = None, encrypt: bool | None = None) -> AppendResult`
 把 `row`(匹配 schema 的 dict)序列化、可选压缩+加密、追加。`resource_id` 为 1–512 字节。`compress` / `encrypt` 默认跟随 chunk 设置;传 `False` 对本条跳过。返回落点。
 
-#### `writer.append_tombstone(resource_id) -> AppendResult`
+#### `writer.append_tombstone(resource_id: bytes) -> AppendResult`
 为 `resource_id` 追加一个删除标记(tombstone flag、空 payload)。
 
-#### `writer.append_many(items) -> list[AppendResult]`
+#### `writer.append_many(items: Iterable[tuple[bytes, dict]]) -> list[AppendResult]`
 对 `(resource_id, row)` 可迭代序列的 `append` 便捷封装。不隐式 flush。
 
-#### `writer.flush(*, sync=False)` · `writer.close(*, sync=False)`
+#### `writer.flush(*, sync: bool = False) -> None` · `writer.close(*, sync: bool = False) -> None`
 提交 header 可变区计数(`sync=True` 则 `fsync`)。`close` 先 flush 再关(也是上下文管理器的退出)。属性:`header`、`schema`、`entry_count`、`tail_offset`。
 
 #### `AppendResult`
@@ -316,16 +333,16 @@ python benchmarks/gil_scaling_probe.py              # 为什么加密不上多�
 
 ### 读
 
-#### `ChunkReader.open(path, *, passphrase=None, mmap=True) -> ChunkReader`
+#### `ChunkReader.open(path: str | os.PathLike, *, passphrase: str | bytes | None = None, mmap: bool = True) -> ChunkReader`
 打开 chunk 读取。`passphrase` 仅用于解码加密 chunk 的字段(header / `resource_id` / `scan_raw` 无需它)。`mmap=True` 内存映射便于随机访问。
 
-#### `reader.read_at(offset) -> Entry`
+#### `reader.read_at(offset: int) -> Entry`
 按绝对 offset(来自 manifest)读单条 entry。校验 checksum(经 `Entry.checksum_ok` 报告,不抛)。offset 非合法 entry 抛 `InvalidEntryError`,加密却无密钥抛 `EncryptionError`。
 
-#### `reader.scan(*, verify=True) -> Iterator[Entry]`
+#### `reader.scan(*, verify: bool = True) -> Iterator[Entry]`
 从头到尾产出解码后的 entry。`verify=True`(默认)逐条校验 checksum 并**跳过损坏 resync**(冷存储恢复);`verify=False` 更快,信任 framing,遇首个异常即停(`checksum_ok` 为 `None`)。
 
-#### `reader.scan_raw(*, verify=True) -> Iterator[RawEntry]`
+#### `reader.scan_raw(*, verify: bool = True) -> Iterator[RawEntry]`
 同 `scan`,但产出**存储态**(仍压缩/加密)payload —— 无需 passphrase。用于完整性巡检或拷贝。
 
 属性:`header -> ChunkHeader`、`schema -> Schema | None`(无密钥打开加密 chunk 时为 `None`)。
@@ -338,7 +355,7 @@ python benchmarks/gil_scaling_probe.py              # 为什么加密不上多�
 
 ### 维护
 
-#### `coldcrate.repair(path) -> RepairResult`
+#### `coldcrate.repair(path: str | os.PathLike) -> RepairResult`
 恢复崩溃留下的脏 chunk:扫描最长合法连续序列(checksum 校验、无密钥)、截掉尾部残块、重写 header 计数。返回 `RepairResult(entry_count, tail_offset, truncated_bytes)`。
 
 #### `ChunkHeader`
