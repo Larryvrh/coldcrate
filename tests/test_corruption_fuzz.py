@@ -58,16 +58,16 @@ def _exercise(path, offsets, passphrase):
                 pass
 
 
-@pytest.mark.parametrize("kw,pw", [
-    ({}, None),
-    ({"compression": "zstd"}, None),
-    ({"compression": "zstd", "encryption": "aes-256-xts", "passphrase": "pw"}, "pw"),
+@pytest.mark.parametrize("kw,pw,seed", [
+    ({}, None, 1),
+    ({"compression": "zstd"}, None, 2),
+    ({"compression": "zstd", "encryption": "aes-256-xts", "passphrase": "pw"}, "pw", 3),
 ])
-def test_corruption_fuzz_never_crashes(tmp_path, kw, pw):
+def test_corruption_fuzz_never_crashes(tmp_path, kw, pw, seed):
     base_path = tmp_path / "base.coldcrate"
     offsets = _build(base_path, **kw)
     base = base_path.read_bytes()
-    rng = random.Random(0xF0F0 ^ hash(str(kw)) & 0xFFFF)
+    rng = random.Random(seed)  # deterministic (PYTHONHASHSEED-independent)
 
     for it in range(250):
         data = bytearray(base)
@@ -85,6 +85,19 @@ def test_corruption_fuzz_never_crashes(tmp_path, kw, pw):
             raise AssertionError(
                 f"iter {it} (kw={kw}): non-ColdCrateError {type(exc).__name__}: {exc}"
             )
+
+
+def test_corrupt_kdf_log2n_is_clean_error(tmp_path):
+    """Regression for a fuzz find: a corrupted kdf_log2n made scrypt raise a raw
+    OverflowError; it must now be a clean ColdCrateError."""
+    path = tmp_path / "e.coldcrate"
+    with cc.ChunkWriter.create(path, _schema(), encryption="aes-256-xts", passphrase="pw") as w:
+        w.append(b"k", _row(1))
+    data = bytearray(path.read_bytes())
+    data[58] = 143  # header offset 58 = kdf_log2n -> absurd, would overflow scrypt
+    path.write_bytes(bytes(data))
+    with pytest.raises(cc.ColdCrateError):
+        cc.ChunkReader.open(path, passphrase="pw")
 
 
 def test_truncation_fuzz_never_crashes(tmp_path):

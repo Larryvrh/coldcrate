@@ -46,6 +46,10 @@ UNIT_SIZE = 1 << 24  # 16 MiB (XTS maximum data unit)
 DEFAULT_LOG2N = 15   # scrypt N = 2**15
 DEFAULT_R = 8
 DEFAULT_P = 1
+# Upper bound on log2n. Real values are ~14..24; this caps absurd or corrupted
+# header values (kdf_log2n is a u8, so a flipped byte could be up to 255) so
+# `n = 1 << log2n` can't overflow C limits inside scrypt.
+MAX_KDF_LOG2N = 32
 _PERSON = b"coldcrt-ekey\x00\x00\x00\x00"  # BLAKE2b personalisation, exactly 16 bytes
 
 assert len(_PERSON) == 16
@@ -109,6 +113,8 @@ def validate_kdf_params(log2n: int, r: int, p: int) -> None:
             raise EncryptionError(f"kdf {name} must be an int in 0..255, got {value!r}")
     if log2n < 1 or r < 1 or p < 1:
         raise EncryptionError("kdf log2n, r, p must each be >= 1")
+    if log2n > MAX_KDF_LOG2N:
+        raise EncryptionError(f"kdf log2n {log2n} exceeds maximum {MAX_KDF_LOG2N}")
 
 
 def derive_master(
@@ -123,7 +129,14 @@ def derive_master(
     pw = as_passphrase_bytes(passphrase)
     n = 1 << log2n
     maxmem = 128 * r * n * 2 + (1 << 20)
-    dk = hashlib.scrypt(pw, salt=salt, n=n, r=r, p=p, maxmem=maxmem, dklen=32)
+    # Parameters may come from a corrupted header; convert any scrypt failure
+    # (overflow / excessive memory / bad value) into a clean EncryptionError.
+    try:
+        dk = hashlib.scrypt(pw, salt=salt, n=n, r=r, p=p, maxmem=maxmem, dklen=32)
+    except (ValueError, OverflowError, MemoryError) as exc:
+        raise EncryptionError(
+            f"key derivation failed (bad or excessive KDF parameters): {exc}"
+        ) from None
     key = bytearray(dk)
     mlock(key)
     return key

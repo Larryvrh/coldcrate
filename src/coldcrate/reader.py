@@ -304,6 +304,9 @@ def _open_header_schema(file, passphrase):
 
     master = None
     if header.encryption != 0 and passphrase is not None:
+        # the KDF params come from the header and may be corrupt -> validate
+        # before use so a bad value is a clean error, not a scrypt crash
+        _crypto.validate_kdf_params(header.kdf_log2n, header.kdf_r, header.kdf_p)
         master = _crypto.derive_master(
             passphrase,
             header.kdf_salt,
